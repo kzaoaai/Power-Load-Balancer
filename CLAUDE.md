@@ -22,7 +22,7 @@
 
 ## Test and lint
 
-- `./scripts/test` runs the suite (180 tests). It needs `.venv` on Python
+- `./scripts/test` runs the suite (202 tests). It needs `.venv` on Python
   3.14, built from `requirements_test.txt` as `AGENTS.md` describes (harness
   0.13.375 = HA 2026.10.4; the 3.12 / HA 2025.1 harness had no subentries).
 - `uvx ruff@<version pinned in requirements.txt> check .` reports 24
@@ -61,7 +61,7 @@ Production installs the fork through the Home Assistant Marketplace
 
 ## Current state and open items
 
-- Latest release: **v2.1.6**. Release notes on GitHub carry the per-version
+- Latest release: **v2.2.0**. Release notes on GitHub carry the per-version
   history; what follows is the shape of the code now.
 - **Appliances are config subentries** of type `appliance` (unique id = the
   appliance entity; data = the per-appliance dict plus `balancing_enabled`).
@@ -103,6 +103,22 @@ Production installs the fork through the Home Assistant Marketplace
   on the meter path and the cooldown timer alike. A restore stays
   reserved until its own sensor shows the draw: settling reads the raw
   sensor, never the nameplate/learned fallback.
+- **Units** (`units.py`, v2.2.0): `measure_unit` power (default) or
+  current. The balancing code never changes unit: it runs in engine units,
+  watts in power mode and amps x 230 in current mode, so every fraction and
+  margin keeps its meaning and conversion happens only at the edges: the
+  meter reading (`UnitModel.meter`), budgets (`budget`, stored keys keep
+  their `_watt` names and hold amps in current mode), appliance live
+  readings (`live`: its own `current_sensor`, else watts x 230 / voltage),
+  sizes while off (`reference` by `load_type`: resistive scales with V,
+  constant power with 1/V; `rated` = label amps x 230) and texts (`fmt`).
+  The power monitor keeps raw watts beside engine units for the learner,
+  which stores resistive readings scaled to 230 V in current mode. Voltage
+  comes from `voltage_sensor` (100-300 V believed, else last good, else
+  `fallback_voltage`). Saved sheds carry their unit; a size saved in the
+  other unit is dropped. A meter whose unit does not fit the mode pauses
+  balancing. `tests/test_current_mode.py` re-runs 11 power-mode scenarios in
+  current mode at 230 V; they must keep passing unchanged.
 - Options flow: native menu (main settings, notifications, appliances and
   shed order, save). The appliances step is a Markdown table built from
   `shed_order` in `balancing_engine.py`, the ladder's own sort, so it
@@ -134,8 +150,9 @@ Production installs the fork through the Home Assistant Marketplace
     (`appliance_entities.py`, `async_added_to_hass` returns before
     registering the relink listeners) never links if a device appears
     later; a reload fixes it.
-  - The budget number (`number.py`) caps at 20000 and always shows W,
-    although the budget is compared against VA as well.
+  - The budget number (`number.py`) caps at 20000 and shows W in power
+    mode, although the budget is compared against VA as well (in current
+    mode it shows A, capped at 200).
   - `log_filter.py` at the repo root (a dev script, not shipped) passes
     `%s` without an argument.
 - Decided against (do not re-propose): a grace delay before a budget

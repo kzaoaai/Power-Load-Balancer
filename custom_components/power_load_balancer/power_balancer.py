@@ -42,14 +42,18 @@ from .const import (
     CONF_BUDGET_SOURCE_ENTITY,
     CONF_BUDGET_SOURCE_MAP,
     CONF_COOLDOWN_SECONDS,
+    CONF_FALLBACK_VOLTAGE,
     CONF_MAIN_POWER_SENSOR,
+    CONF_MEASURE_UNIT,
     CONF_POWER_BUDGET_WATT,
     CONF_POWER_SENSORS,
     CONF_SUSTAINED_DURATION_SECONDS,
     CONF_SUSTAINED_ENABLED,
     CONF_SUSTAINED_THRESHOLD_PERCENT,
+    CONF_VOLTAGE_SENSOR,
     DEFAULT_BUDGET_RAISE_DELAY_SECONDS,
     DEFAULT_COOLDOWN_SECONDS,
+    DEFAULT_FALLBACK_VOLTAGE,
     DEFAULT_SUSTAINED_DURATION_SECONDS,
     DEFAULT_SUSTAINED_ENABLED,
     DEFAULT_SUSTAINED_THRESHOLD_PERCENT,
@@ -62,6 +66,7 @@ from .const import (
     ISSUE_TRANSLATION_KEY_DEVICE_NOT_CONTROLLABLE,
     ISSUE_TRANSLATION_KEY_DEVICE_UNAVAILABLE,
     ISSUE_TRANSLATION_KEY_ENTITY_NOT_REGISTERED,
+    MEASURE_CURRENT,
     METER_STALE_SECONDS,
     NON_BINARY_ACTIVE_STATE_DOMAINS,
     NOTIFY_BUDGET,
@@ -89,6 +94,7 @@ from .notify_channels import (
     resolve_notify_services,
 )
 from .power_monitor import PowerMonitor
+from .units import UnitModel
 
 _LOGGER = logging.getLogger(__name__)
 AVAILABILITY_EVENT_HISTORY_SIZE = 100
@@ -180,7 +186,19 @@ class PowerLoadBalancer:
             CONF_ALL_APPLIANCES, self._monitored_sensors
         )
         self._appliance_listeners: list[Callable[[], None]] = []
-        self._power_budget = config_data[CONF_POWER_BUDGET_WATT]
+        self._units = UnitModel(
+            current_mode=config_data.get(CONF_MEASURE_UNIT) == MEASURE_CURRENT,
+            fallback_voltage=float(
+                config_data.get(CONF_FALLBACK_VOLTAGE) or DEFAULT_FALLBACK_VOLTAGE
+            ),
+        )
+        self._voltage_sensor: str | None = (
+            config_data.get(CONF_VOLTAGE_SENSOR) or None
+            if self._units.current_mode
+            else None
+        )
+        self._voltage_unsub: Callable[[], None] | None = None
+        self._power_budget = self._units.budget(config_data[CONF_POWER_BUDGET_WATT])
         self._global_cooldown_seconds = config_data.get(
             CONF_COOLDOWN_SECONDS, DEFAULT_COOLDOWN_SECONDS
         )
@@ -215,9 +233,9 @@ class PowerLoadBalancer:
             config_data.get(CONF_BUDGET_SOURCE_ENTITY) or None
         )
         source_map = config_data.get(CONF_BUDGET_SOURCE_MAP) or {}
-        self._budget_source_map: dict[str, int] = (
+        self._budget_source_map: dict[str, float] = (
             {
-                str(state): int(watts)
+                str(state): self._units.budget(watts)
                 for state, watts in source_map.items()
                 if isinstance(watts, int | float) and watts > 0
             }
@@ -244,6 +262,7 @@ class PowerLoadBalancer:
             self._main_power_sensor_entity_id,
             self._monitored_sensors,
             self._power_budget,
+            self._units,
         )
         self._appliance_controller = ApplianceController(
             hass,
@@ -253,11 +272,13 @@ class PowerLoadBalancer:
         )
         self._appliance_controller.power_of = self._measured_power_for_appliance
         self._appliance_controller.meter_paused = self._check_meter_stale
+        self._appliance_controller.units = self._units
         self._draw_store: Store[dict[str, Any]] | None = None
         self._last_draw_save: float | None = None
         self._balancing_engine = BalancingEngine(
             hass, self._monitored_sensors, self._power_budget
         )
+        self._balancing_engine.fmt = self._units.fmt
         self._apply_effective_budget()
 
         monitored_sensor_ids = [
@@ -413,6 +434,16 @@ class PowerLoadBalancer:
 
         self._start_health_tracking()
 
+        if self._voltage_sensor:
+            # Taken before the meter is first acted on, so the first decision
+            # already uses the voltage the appliances get.
+            current = self.hass.states.get(self._voltage_sensor)
+            if current is not None:
+                self._units.update_voltage(current.state)
+            self._voltage_unsub = async_track_state_change_event(
+                self.hass, self._voltage_sensor, self._handle_voltage_change
+            )
+
         if self._budget_source_entity and self._budget_source_map:
             self._budget_source_unsub = async_track_state_change_event(
                 self.hass,
@@ -426,6 +457,18 @@ class PowerLoadBalancer:
                 self._apply_source_budget(current.state, immediate=True)
 
         _LOGGER.debug("PowerLoadBalancer listeners registered.")
+
+    @callback
+    def _handle_voltage_change(self, event: Any) -> None:
+        """
+        Keep the voltage the appliances get; an unbelievable one is ignored.
+
+        Balancing reads it between events, so one pass always uses one
+        voltage.
+        """
+        new_state = event.data.get("new_state")
+        if new_state is not None:
+            self._units.update_voltage(new_state.state)
 
     @callback
     def _handle_budget_source_change(self, event: Any) -> None:
@@ -825,6 +868,9 @@ class PowerLoadBalancer:
             if self._budget_source_unsub:
                 self._budget_source_unsub()
                 self._budget_source_unsub = None
+            if self._voltage_unsub:
+                self._voltage_unsub()
+                self._voltage_unsub = None
             self._cancel_budget_raise()
             self._budget_entity = None
 
@@ -918,9 +964,18 @@ class PowerLoadBalancer:
         self.async_check_and_balance()
 
     @property
-    def power_budget(self) -> int:
-        """Return the current power budget."""
+    def power_budget(self) -> float:
+        """Return the current power budget in engine units."""
         return self._power_budget
+
+    def reference_size(self, appliance: str) -> float:
+        """Return an appliance's size while off, in engine units at this voltage."""
+        return self._appliance_controller.get_reference_power(appliance)
+
+    @property
+    def units(self) -> UnitModel:
+        """Return the unit the balancer counts in and its conversions."""
+        return self._units
 
     @property
     def effective_budget(self) -> float:
@@ -943,7 +998,7 @@ class PowerLoadBalancer:
         self._power_monitor.set_effective_budget(effective_budget)
         self._balancing_engine.set_effective_budget(effective_budget)
 
-    def set_power_budget(self, budget: int) -> None:
+    def set_power_budget(self, budget: float) -> None:
         """Set the power budget and propagate to sub-components."""
         if budget == self._power_budget:
             return
@@ -953,13 +1008,14 @@ class PowerLoadBalancer:
         self._balancing_engine.set_power_budget(budget)
         self._apply_effective_budget()
         _LOGGER.info(
-            "Power budget updated to %s W (effective budget %s W)",
-            budget,
-            round(self.effective_budget),
+            "Power budget updated to %s (effective budget %s)",
+            self._units.fmt(budget),
+            self._units.fmt(self.effective_budget),
         )
         self._event_dispatcher.add_log_entry(
-            f"Power budget changed from {old_budget} W to {budget} W "
-            f"(effective {round(self.effective_budget)} W)",
+            f"Power budget changed from {self._units.fmt(old_budget)} to "
+            f"{self._units.fmt(budget)} "
+            f"(effective {self._units.fmt(self.effective_budget)})",
             category=NOTIFY_BUDGET,
         )
 
@@ -1163,10 +1219,10 @@ class PowerLoadBalancer:
                         entity_id,
                         reason=(
                             "turn-on vetoed: load "
-                            f"{round(self.get_total_house_power())} W plus "
-                            f"{round(power_to_add)} W would exceed the "
+                            f"{self._units.fmt(self.get_total_house_power())} plus "
+                            f"{self._units.fmt(power_to_add)} would exceed the "
                             f"effective budget of "
-                            f"{round(self.effective_budget)} W"
+                            f"{self._units.fmt(self.effective_budget)}"
                         ),
                     )
                     return
@@ -1190,6 +1246,22 @@ class PowerLoadBalancer:
         """Return the current total house power as measured by the main power sensor."""
         return self._power_monitor.get_total_house_power()
 
+    def _meter_unit_problem(self, state: Any) -> str | None:
+        """
+        Return why the meter's unit cannot be used in this mode, or None.
+
+        A power reading taken as amps (or the reverse) is off by a factor of
+        about 230: 3000 VA read as 3000 A would shed everything. The options
+        flow refuses such a meter; this covers one whose unit changed later.
+        """
+        unit = state.attributes.get("unit_of_measurement")
+        is_current = unit in ("A", "mA", "kA")
+        if self._units.current_mode and unit is not None and not is_current:
+            return f"reports {unit}, not amps"
+        if not self._units.current_mode and is_current:
+            return f"reports {unit}; set Measure in to Current to use it"
+        return None
+
     def _check_meter_stale(self) -> bool:
         """
         Return True, and say so once, while the main meter cannot be trusted.
@@ -1199,7 +1271,8 @@ class PowerLoadBalancer:
         restoring against a house it can no longer see. Home Assistant
         refreshes last_reported on every report, even an unchanged value, so
         silence longer than METER_STALE_SECONDS means the feed has stopped.
-        A meter that is unknown or unavailable pauses balancing too: the
+        A meter whose unit does not fit the mode pauses it as well. A meter
+        that is unknown or unavailable pauses balancing too: the
         power monitor keeps its last number, which would otherwise drive
         sheds and restores. Before the first valid reading (startup) the
         pause is silent, so a restart does not announce one.
@@ -1210,8 +1283,9 @@ class PowerLoadBalancer:
             problem = "has no reading" if state is None else f"is {state.state}"
         else:
             self._meter_seen = True
+            problem = self._meter_unit_problem(state)
             age = wall_time() - state.last_reported_timestamp
-            if age > METER_STALE_SECONDS:
+            if problem is None and age > METER_STALE_SECONDS:
                 problem = f"has not reported for {round(age)} s"
 
         if problem is None:
@@ -1275,9 +1349,9 @@ class PowerLoadBalancer:
         if is_over_budget:
             if not self._was_over_budget:
                 _LOGGER.warning(
-                    "Total power %s W exceeds budget %s W. Initiating balancing.",
-                    current_total_power,
-                    self._power_budget,
+                    "Total power %s exceeds budget %s. Initiating balancing.",
+                    self._units.fmt(current_total_power),
+                    self._units.fmt(self._power_budget),
                 )
             else:
                 _LOGGER.debug(
@@ -1296,18 +1370,19 @@ class PowerLoadBalancer:
                 else 0
             )
             shed_initiated = self._balance_down(
-                f"Sustained load: at or above {round(self.effective_budget)} W "
+                f"Sustained load: at or above {self._units.fmt(self.effective_budget)} "
                 f"({self._sustained_threshold_percent}% of "
-                f"{self._power_budget} W budget) for {sustained_seconds} s"
+                f"{self._units.fmt(self._power_budget)} budget) "
+                f"for {sustained_seconds} s"
             )
             if shed_initiated:
                 _LOGGER.warning(
-                    "Sustained load: %s W has stayed at or above the effective "
-                    "budget of %s W (%s%% of %s W) for %s s. Shedding.",
-                    current_total_power,
-                    round(self.effective_budget),
+                    "Sustained load: %s has stayed at or above the effective "
+                    "budget of %s (%s%% of %s) for %s s. Shedding.",
+                    self._units.fmt(current_total_power),
+                    self._units.fmt(self.effective_budget),
                     self._sustained_threshold_percent,
-                    self._power_budget,
+                    self._units.fmt(self._power_budget),
                     sustained_seconds,
                 )
                 self._reported_sustained_failure = False
@@ -1315,17 +1390,17 @@ class PowerLoadBalancer:
             else:
                 if not self._reported_sustained_failure:
                     _LOGGER.warning(
-                        "Sustained load: %s W at or above the effective budget "
-                        "of %s W for %s s, but no appliance is available to "
+                        "Sustained load: %s at or above the effective budget "
+                        "of %s for %s s, but no appliance is available to "
                         "shed.",
-                        current_total_power,
-                        round(self.effective_budget),
+                        self._units.fmt(current_total_power),
+                        self._units.fmt(self.effective_budget),
                         sustained_seconds,
                     )
                     self._event_dispatcher.add_log_entry(
-                        f"Unable to shed: {round(current_total_power)} W at or "
+                        f"Unable to shed: {self._units.fmt(current_total_power)} at or "
                         f"above the effective budget of "
-                        f"{round(self.effective_budget)} W with no appliance "
+                        f"{self._units.fmt(self.effective_budget)} with no appliance "
                         f"available",
                         category=NOTIFY_PROBLEM,
                     )
@@ -1335,9 +1410,9 @@ class PowerLoadBalancer:
         else:
             if self._was_over_budget:
                 _LOGGER.info(
-                    "Power returned within budget: %s W <= %s W",
-                    current_total_power,
-                    self._power_budget,
+                    "Power returned within budget: %s <= %s",
+                    self._units.fmt(current_total_power),
+                    self._units.fmt(self._power_budget),
                 )
             _LOGGER.debug(
                 "Total power %s W is within budget %s W.",
@@ -1680,7 +1755,7 @@ class PowerLoadBalancer:
                         "due_at": None,
                         "reason": (
                             f"load at or above the effective budget of "
-                            f"{round(self.effective_budget)} W and nothing "
+                            f"{self._units.fmt(self.effective_budget)} and nothing "
                             f"is available to shed"
                         ),
                     }
@@ -1693,7 +1768,7 @@ class PowerLoadBalancer:
                         "due_at": self._due_at(remaining),
                         "reason": (
                             f"load at or above the effective budget of "
-                            f"{round(self.effective_budget)} W"
+                            f"{self._units.fmt(self.effective_budget)}"
                         ),
                     }
                 )
@@ -1755,12 +1830,10 @@ class PowerLoadBalancer:
                 else "waiting for the last restore to settle"
             )
         elif needs_watts is not None:
-            reason = f"waiting for {needs_watts} W of headroom"
+            reason = f"waiting for {self._units.fmt(needs_watts)} of headroom"
         else:
-            reason = (
-                f"waiting for the load to fall below "
-                f"{round(self.effective_budget * RESTORE_UNKNOWN_SIZE_FRACTION)} W"
-            )
+            half = self.effective_budget * RESTORE_UNKNOWN_SIZE_FRACTION
+            reason = f"waiting for the load to fall below {self._units.fmt(half)}"
 
         return {
             "action": "restore",
@@ -1824,6 +1897,13 @@ class PowerLoadBalancer:
             "entry_id": self.entry.entry_id,
             "power_budget_watt": self._power_budget,
             "effective_budget_watt": self.effective_budget,
+            "units": {
+                **self._units.snapshot(),
+                "voltage_sensor": self._voltage_sensor,
+                "power_budget": self._units.fmt(self._power_budget),
+                "effective_budget": self._units.fmt(self.effective_budget),
+                "total": self._units.fmt(self.get_total_house_power()),
+            },
             "main_power_sensor_entity_id": self._main_power_sensor_entity_id,
             "monitored_sensor_count": len(self._monitored_sensors),
             "monitored_sensors": self._monitored_sensors,
@@ -2025,7 +2105,7 @@ class PowerLoadBalancer:
             self._appliance_controller.get_power_draw_mode(entity_id)
             == POWER_DRAW_LEARN
         ):
-            size = max(size, self._appliance_controller.learner.learned(entity_id))
+            size = max(size, self._appliance_controller.get_reference_power(entity_id))
         return size
 
     def _learn_draw(self, event: Any) -> None:
@@ -2034,7 +2114,10 @@ class PowerLoadBalancer:
         appliance = self._appliance_controller.get_appliance_for_sensor(sensor_id)
         if appliance is None:
             return
-        watts = self._power_monitor.get_sensor_power(sensor_id)
+        watts = self._units.learn(
+            self._power_monitor.get_sensor_watts(sensor_id),
+            self._appliance_controller.get_load_type(appliance),
+        )
         learner = self._appliance_controller.learner
         before = learner.learned(appliance)
         if learner.add(appliance, watts):

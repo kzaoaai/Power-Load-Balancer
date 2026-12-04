@@ -1,0 +1,157 @@
+"""
+The unit the balancer counts in, and the conversions at its edges.
+
+In power mode everything is watts (VA counted alike), as in every release
+before 2.2. In current mode the main meter and the budgets are amps, and each
+appliance figure becomes amps at the voltage the appliance gets.
+
+The balancing code never changes unit. It works in engine units: watts in
+power mode, amps x NOMINAL_VOLTAGE in current mode. Every fraction, margin and
+percentage therefore keeps its meaning, an equivalence run at 230 V decides
+exactly as power mode does, and conversion happens only at the edges: meter
+readings, budgets, appliance readings and sizes, learned readings and the
+numbers shown to people.
+"""
+
+from __future__ import annotations
+
+import logging
+import math
+from typing import TYPE_CHECKING, Any
+
+from .const import (
+    LOAD_CONSTANT_POWER,
+    NOMINAL_VOLTAGE,
+    VOLTAGE_MAX_VALID,
+    VOLTAGE_MIN_VALID,
+)
+from .validation import convert_current_to_amps, convert_power_to_watts
+
+if TYPE_CHECKING:
+    from homeassistant.core import State
+
+_LOGGER = logging.getLogger(__name__)
+
+
+class UnitModel:
+    """Convert between what sensors and people use and the engine's unit."""
+
+    def __init__(
+        self, *, current_mode: bool = False, fallback_voltage: float = NOMINAL_VOLTAGE
+    ) -> None:
+        """Start with no voltage reading: the fallback stands in until one."""
+        self.current_mode = current_mode
+        self._fallback = (
+            float(fallback_voltage)
+            if VOLTAGE_MIN_VALID <= float(fallback_voltage) <= VOLTAGE_MAX_VALID
+            else NOMINAL_VOLTAGE
+        )
+        self._voltage: float | None = None
+
+    @property
+    def unit(self) -> str:
+        """Return the unit people see: A in current mode, W otherwise."""
+        return "A" if self.current_mode else "W"
+
+    @property
+    def voltage(self) -> float:
+        """Return the last good voltage reading, else the fallback."""
+        return self._voltage if self._voltage is not None else self._fallback
+
+    @property
+    def has_voltage_reading(self) -> bool:
+        """Return whether a valid voltage reading has arrived."""
+        return self._voltage is not None
+
+    def update_voltage(self, raw: Any) -> bool:
+        """
+        Take a voltage reading if it is believable; return whether it was.
+
+        Anything that is not a finite number between VOLTAGE_MIN_VALID and
+        VOLTAGE_MAX_VALID is ignored, so an outage reading 0 V, a sensor in mV
+        or an unavailable state keeps the last good reading in force.
+        """
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            return False
+        if not math.isfinite(value) or not (
+            VOLTAGE_MIN_VALID <= value <= VOLTAGE_MAX_VALID
+        ):
+            return False
+        self._voltage = value
+        return True
+
+    def meter(self, value: float, state: State) -> float:
+        """Return a main meter reading in engine units."""
+        if self.current_mode:
+            return convert_current_to_amps(value, state) * NOMINAL_VOLTAGE
+        return convert_power_to_watts(value, state)
+
+    def budget(self, value: float) -> float:
+        """Return a budget given in the configured unit in engine units."""
+        return float(value) * NOMINAL_VOLTAGE if self.current_mode else float(value)
+
+    def to_display(self, engine: float) -> float:
+        """Return an engine figure in the configured unit."""
+        return engine / NOMINAL_VOLTAGE if self.current_mode else engine
+
+    def fmt(self, engine: float) -> str:
+        """Return an engine figure as people read it: '38.0 A' or '8740 W'."""
+        if self.current_mode:
+            return f"{engine / NOMINAL_VOLTAGE:.1f} A"
+        return f"{round(engine)} W"
+
+    def live(self, watts: float, amps: float | None = None) -> float:
+        """
+        Return a running appliance's draw in engine units.
+
+        Its own current reading where it has one; otherwise its watts at the
+        voltage it gets, which is its current whatever kind of load it is.
+        """
+        if not self.current_mode:
+            return watts
+        if amps is not None:
+            return amps * NOMINAL_VOLTAGE
+        return watts * NOMINAL_VOLTAGE / self.voltage
+
+    def reference(self, watts: float, load_type: str) -> float:
+        """
+        Return a size in watts (nameplate or learned) in engine units.
+
+        The size is what the appliance draws at NOMINAL_VOLTAGE. A resistive
+        load's current falls in step with the voltage; a constant-power load's
+        rises as the voltage falls.
+        """
+        if not self.current_mode:
+            return watts
+        if load_type == LOAD_CONSTANT_POWER:
+            return watts * NOMINAL_VOLTAGE / self.voltage
+        return watts * self.voltage / NOMINAL_VOLTAGE
+
+    @staticmethod
+    def rated(amps: float) -> float:
+        """Return a rated current in engine units (amps x nominal voltage)."""
+        return amps * NOMINAL_VOLTAGE
+
+    def learn(self, watts: float, load_type: str) -> float:
+        """
+        Return a running reading as it should be learned.
+
+        In current mode a resistive load's reading is scaled to what it would
+        draw at NOMINAL_VOLTAGE, so a sag does not shrink what is learned.
+        A constant-power load draws the same watts at any voltage.
+        """
+        if not self.current_mode or load_type == LOAD_CONSTANT_POWER:
+            return watts
+        ratio = NOMINAL_VOLTAGE / self.voltage
+        return watts * ratio * ratio
+
+    def snapshot(self) -> dict[str, Any]:
+        """Return the unit state for diagnostics."""
+        return {
+            "unit": self.unit,
+            "voltage": self.voltage,
+            "voltage_from_sensor": self.has_voltage_reading,
+            "fallback_voltage": self._fallback,
+        }

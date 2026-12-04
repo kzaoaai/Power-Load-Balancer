@@ -50,6 +50,12 @@ class PowerBudgetNumber(NumberEntity):
         self._balancer = balancer
         self._config_entry = config_entry
         self._attr_unique_id = f"{self._balancer.entry.entry_id}_power_budget"
+        if balancer.units.current_mode:
+            # Breaker-sized budgets: tenths of an amp, up to 200 A.
+            self._attr_native_unit_of_measurement = "A"
+            self._attr_native_min_value = 0.1
+            self._attr_native_max_value = 200
+            self._attr_native_step = 0.1
 
     async def async_added_to_hass(self) -> None:
         """Show budget changes made by the balancer itself, not only by users."""
@@ -70,23 +76,29 @@ class PowerBudgetNumber(NumberEntity):
 
     @property
     def native_value(self) -> float:
-        """Return the current power budget."""
-        return self._balancer.power_budget
+        """Return the current budget in the configured unit."""
+        value = self._balancer.units.to_display(self._balancer.power_budget)
+        return round(value, 1) if self._balancer.units.current_mode else value
 
     async def async_set_native_value(self, value: float) -> None:
-        """Set the power budget value."""
-        new_budget = int(value)
-        if new_budget < 1:
+        """Set the budget, given in the configured unit."""
+        units = self._balancer.units
+        new_budget: float = round(value, 1) if units.current_mode else int(value)
+        if new_budget < self._attr_native_min_value:
             _LOGGER.warning(
-                "Ignoring invalid power budget %s W (must be at least 1 W)",
+                "Ignoring invalid budget %s %s (must be at least %s %s)",
                 new_budget,
+                units.unit,
+                self._attr_native_min_value,
+                units.unit,
             )
             self.async_write_ha_state()
             return
-        if new_budget == self._balancer.power_budget:
+        engine_budget = units.budget(new_budget)
+        if engine_budget == self._balancer.power_budget:
             self.async_write_ha_state()
             return
-        self._balancer.set_power_budget(new_budget)
+        self._balancer.set_power_budget(engine_budget)
 
         # The balancer already runs on the new budget; persisting it must not
         # reload it.
@@ -108,5 +120,5 @@ class PowerBudgetNumber(NumberEntity):
             # one away from it) calls no listener to consume the skip.
             self._balancer.cancel_skip_reload()
 
-        _LOGGER.info("Power budget updated to %s W", new_budget)
+        _LOGGER.info("Budget updated to %s %s", new_budget, units.unit)
         self.async_write_ha_state()

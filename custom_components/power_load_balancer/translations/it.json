@@ -11,7 +11,7 @@
           "sustained_threshold_percent": "Soglia di carico prolungato (% del budget)",
           "sustained_duration_seconds": "Durata del carico prolungato prima della riduzione (secondi)"
         },
-        "description": "Scegli il contatore principale e il budget. Aggiungi gli apparecchi dopo, dalla pagina dell'integrazione.",
+        "description": "Scegli il contatore principale e il budget. Aggiungi gli apparecchi dopo, dalla pagina dell'integrazione.{note}",
         "title": "Configurazione di Power Load Balancer",
         "data_description": {
           "budget_mode": "Fisso mantiene un solo budget. Variabile segue un'altra entità, ad esempio un sensore che indica la fonte che alimenta la casa, con un budget per ciascuno dei suoi stati; la scegli e li imposti nella pagina successiva.",
@@ -115,7 +115,7 @@
           "sustained_threshold_percent": "Soglia di carico prolungato (% del budget)",
           "sustained_duration_seconds": "Durata del carico prolungato prima della riduzione (secondi)"
         },
-        "description": "Modifica il sensore di potenza principale, il budget di potenza e le impostazioni di attesa.",
+        "description": "Modifica il sensore di potenza principale, il budget di potenza e le impostazioni di attesa.{note}",
         "title": "Modifica impostazioni sensore principale",
         "data_description": {
           "budget_mode": "Fisso mantiene un solo budget. Variabile segue un'altra entità, ad esempio un sensore che indica la fonte che alimenta la casa, con un budget per ciascuno dei suoi stati; la scegli e li imposti nella pagina successiva.",

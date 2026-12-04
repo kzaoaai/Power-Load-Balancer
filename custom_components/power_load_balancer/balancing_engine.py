@@ -21,6 +21,7 @@ from .const import (
     RESTORE_MARGIN_FRACTION,
     RESTORE_UNKNOWN_SIZE_FRACTION,
 )
+from .units import UnitModel
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Iterator
@@ -79,7 +80,7 @@ class BalancingEngine:
         self,
         hass: HomeAssistant,
         monitored_sensors: list[dict[str, Any]],
-        power_budget: int,
+        power_budget: float,
     ) -> None:
         """
         Initialize the BalancingEngine.
@@ -95,8 +96,9 @@ class BalancingEngine:
         self._power_budget = power_budget
         self._effective_budget: float = float(power_budget)
         self._reported_balance_down_failure = False
+        self.fmt: Callable[[float], str] = UnitModel().fmt
 
-    def set_power_budget(self, power_budget: int) -> None:
+    def set_power_budget(self, power_budget: float) -> None:
         """Update the power budget at runtime."""
         self._power_budget = power_budget
 
@@ -217,11 +219,10 @@ class BalancingEngine:
 
             if fits:
                 _LOGGER.info(
-                    "Restoring %s: sufficient power headroom "
-                    "(%s W available, %s W needed)",
+                    "Restoring %s: sufficient power headroom (%s available, %s needed)",
                     appliance_entity_id,
-                    available_budget,
-                    expected_power,
+                    self.fmt(available_budget),
+                    self.fmt(expected_power),
                 )
 
                 callbacks.cancel_scheduled_turn_on(appliance_entity_id)
@@ -322,7 +323,7 @@ class BalancingEngine:
 
         """
         shed_reason = reason or (
-            f"Automatic balancing: Exceeded budget of {self._power_budget} W"
+            f"Automatic balancing: Exceeded budget of {self.fmt(self._power_budget)}"
         )
 
         for sensor_config in self.shed_candidates(

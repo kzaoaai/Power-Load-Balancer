@@ -20,11 +20,15 @@ from .clock import monotonic
 from .const import (
     CONF_APPLIANCE,
     CONF_DEVICE_COOLDOWN,
+    CONF_LOAD_TYPE,
     CONF_NOMINAL_POWER_WATT,
+    CONF_RATED_CURRENT,
     DEFAULT_COOLDOWN_SECONDS,
+    DEFAULT_LOAD_TYPE,
     DEFAULT_NOMINAL_POWER_WATT,
     DOMAIN,
     ISSUE_TRANSLATION_KEY_DEVICE_UNAVAILABLE,
+    LOAD_TYPES,
     NON_BINARY_ACTIVE_STATE_DOMAINS,
     NOTIFY_PROBLEM,
     NOTIFY_RESTORE,
@@ -32,6 +36,7 @@ from .const import (
     OWN_RESTORE_GRACE_SECONDS,
     POWER_DRAW_FIXED,
     POWER_DRAW_LEARN,
+    POWER_DRAW_RATED,
     RESTORE_MARGIN_FRACTION,
     RESTORE_SETTLE_SECONDS,
     RESTORE_SETTLED_FRACTION,
@@ -52,6 +57,7 @@ from .exceptions import (
 )
 from .retry import retry_with_backoff
 from .service import ServiceCallParams, safe_service_call
+from .units import UnitModel
 from .validation import validate_entity_id, validate_entity_state
 
 if TYPE_CHECKING:
@@ -105,6 +111,7 @@ class ApplianceController:
         self.learner = DrawLearner()
         self.power_of: Callable[[str], float] = lambda _entity_id: 0.0
         self.meter_paused: Callable[[], bool] = lambda: False
+        self.units = UnitModel()
         self._last_restore_at: float | None = None
         self._store: Store[dict[str, Any]] | None = None
 
@@ -121,6 +128,7 @@ class ApplianceController:
                     "hvac_mode": self._previous_hvac_modes.get(entity_id),
                     "operation_mode": self._previous_operation_modes.get(entity_id),
                     "expected_power": self._expected_power_restoration.get(entity_id),
+                    "unit": self.units.unit,
                     "shed_at": info.get("shed_at"),
                 }
                 for entity_id, info in self._balanced_off_appliances.items()
@@ -168,7 +176,11 @@ class ApplianceController:
         if isinstance(operation_mode, str) and operation_mode:
             self._previous_operation_modes[entity_id] = operation_mode
         expected_power = record.get("expected_power")
-        if isinstance(expected_power, int | float) and expected_power > 0:
+        # A size saved while counting in the other unit (records before 2.2
+        # carry none and are watts) would be read a factor of 230 off; the
+        # appliance is then sized as one that was never measured.
+        same_unit = record.get("unit", "W") == self.units.unit
+        if same_unit and isinstance(expected_power, int | float) and expected_power > 0:
             self._expected_power_restoration[entity_id] = float(expected_power)
         self._schedule_save()
 
@@ -562,16 +574,44 @@ class ApplianceController:
                 return resolve_power_draw_mode(sensor_config)
         return POWER_DRAW_LEARN
 
+    def _config_of(self, entity_id: str) -> dict[str, Any]:
+        """Return an appliance's configuration, or an empty one."""
+        for sensor_config in self._monitored_sensors:
+            if sensor_config.get(CONF_APPLIANCE) == entity_id:
+                return sensor_config
+        return {}
+
+    def get_load_type(self, entity_id: str) -> str:
+        """Return whether an appliance is a resistive or constant-power load."""
+        load_type = self._config_of(entity_id).get(CONF_LOAD_TYPE)
+        return str(load_type) if load_type in LOAD_TYPES else DEFAULT_LOAD_TYPE
+
+    def get_rated_current(self, entity_id: str) -> float:
+        """Return an appliance's rated current in amps, or 0 if none is set."""
+        try:
+            return max(
+                float(self._config_of(entity_id).get(CONF_RATED_CURRENT) or 0), 0.0
+            )
+        except (TypeError, ValueError):
+            return 0.0
+
     def get_reference_power(self, entity_id: str) -> float:
         """
         Return what an appliance draws when its sensor cannot say, or 0.
 
-        The fixed value in fixed mode, the learned one in learn mode. Zero
+        The fixed value in fixed mode, the learned one in learn mode, the
+        rated current in rated mode, in engine units at the voltage now. Zero
         means unknown, never that the appliance is free.
         """
-        if self.get_power_draw_mode(entity_id) == POWER_DRAW_FIXED:
-            return self.get_nominal_power(entity_id)
-        return self.learner.learned(entity_id)
+        mode = self.get_power_draw_mode(entity_id)
+        if mode == POWER_DRAW_RATED:
+            return self.units.rated(self.get_rated_current(entity_id))
+        watts = (
+            self.get_nominal_power(entity_id)
+            if mode == POWER_DRAW_FIXED
+            else self.learner.learned(entity_id)
+        )
+        return self.units.reference(watts, self.get_load_type(entity_id))
 
     def _get_entity_platform(self, entity_id: str) -> str | None:
         """Return the integration platform that provides an entity."""

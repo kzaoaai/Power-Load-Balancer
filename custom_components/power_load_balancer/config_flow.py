@@ -61,30 +61,45 @@ from .const import (
     CONF_BUDGET_SOURCE_ENTITY,
     CONF_BUDGET_SOURCE_MAP,
     CONF_COOLDOWN_SECONDS,
+    CONF_CURRENT_SENSOR,
     CONF_DEVICE_COOLDOWN,
+    CONF_FALLBACK_VOLTAGE,
     CONF_IMPORTANCE,
+    CONF_LOAD_TYPE,
     CONF_MAIN_POWER_SENSOR,
+    CONF_MEASURE_UNIT,
     CONF_NOMINAL_POWER_WATT,
     CONF_NOTIFY_CHANNELS,
     CONF_NOTIFY_SERVICES,
     CONF_POWER_BUDGET_WATT,
     CONF_POWER_DRAW_MODE,
+    CONF_RATED_CURRENT,
     CONF_SUSTAINED_DURATION_SECONDS,
     CONF_SUSTAINED_ENABLED,
     CONF_SUSTAINED_THRESHOLD_PERCENT,
+    CONF_VOLTAGE_SENSOR,
     DEFAULT_BUDGET_RAISE_DELAY_SECONDS,
     DEFAULT_COOLDOWN_SECONDS,
+    DEFAULT_FALLBACK_VOLTAGE,
     DEFAULT_IMPORTANCE,
+    DEFAULT_LOAD_TYPE,
+    DEFAULT_MEASURE_UNIT,
     DEFAULT_NOMINAL_POWER_WATT,
     DEFAULT_POWER_DRAW_MODE,
     DEFAULT_SUSTAINED_DURATION_SECONDS,
     DEFAULT_SUSTAINED_ENABLED,
     DEFAULT_SUSTAINED_THRESHOLD_PERCENT,
     DOMAIN,
+    LOAD_TYPES,
+    MEASURE_CURRENT,
+    MEASURE_POWER,
+    MEASURE_UNITS,
+    NOMINAL_VOLTAGE,
     NOTIFY_CATEGORIES,
     NOTIFY_CHANNELS,
     POWER_DRAW_FIXED,
     POWER_DRAW_MODES,
+    POWER_DRAW_RATED,
     SUBENTRY_APPLIANCE,
     SUPPORTED_APPLIANCE_DOMAINS,
 )
@@ -155,21 +170,49 @@ def _appliances_in_shed_order(
 
 
 def _appliance_rows(
-    entry: ConfigEntry, importances: Mapping[str, float] | None = None
+    entry: ConfigEntry,
+    importances: Mapping[str, float] | None = None,
+    size_of: Callable[[str], str] | None = None,
 ) -> str:
     """
     Return the appliance table's rows; the header lives in the translation.
 
-    An appliance whose balancing is off shows a dash for its rank.
+    An appliance whose balancing is off shows a dash for its rank. When
+    measuring in amps, each name carries what a restore of it reserves now.
     """
+
+    def _name(subentry: ConfigSubentry) -> str:
+        size = size_of(str(subentry.data.get(CONF_APPLIANCE))) if size_of else ""
+        return f"{subentry.title} ({size} off)" if size else subentry.title
+
     rows = [
         f"| {rank if rank is not None else '-'} "
-        f"| {_table_cell(subentry.title)} | {importance:g} |"
+        f"| {_table_cell(_name(subentry))} | {importance:g} |"
         for rank, subentry, importance in _appliances_in_shed_order(
             entry, importances or {}
         )
     ]
     return "\n".join(rows) or "| - | - | - |"
+
+
+def _restore_size_text(
+    hass: HomeAssistant, entry: ConfigEntry
+) -> Callable[[str], str] | None:
+    """
+    Return what a restore of each appliance reserves now, as text, in amps.
+
+    Only while the entry runs and measures in amps; a size of zero (never
+    measured) shows nothing.
+    """
+    balancer = hass.data.get(DOMAIN, {}).get(entry.entry_id)
+    if balancer is None or not _is_current_mode(entry.data):
+        return None
+
+    def _size(appliance: str) -> str:
+        engine = balancer.reference_size(appliance)
+        return balancer.units.fmt(engine) if engine > 0 else ""
+
+    return _size
 
 
 def _importance_fields(
@@ -224,6 +267,53 @@ def _get_power_sensor_selector() -> EntitySelector:
     return EntitySelector(
         EntitySelectorConfig(domain="sensor", device_class=["power", "apparent_power"])
     )
+
+
+CURRENT_UNITS = ("A", "mA", "kA")
+
+
+def _is_current_mode(config_data: Mapping[str, Any]) -> bool:
+    """Return whether an entry measures in amps."""
+    return config_data.get(CONF_MEASURE_UNIT) == MEASURE_CURRENT
+
+
+def _main_meter_selector() -> EntitySelector:
+    """Return the main meter selector: a power or a current sensor."""
+    return EntitySelector(
+        EntitySelectorConfig(
+            domain="sensor", device_class=["power", "apparent_power", "current"]
+        )
+    )
+
+
+def _current_sensor_selector() -> EntitySelector:
+    """Return the selector for a sensor measuring current."""
+    return EntitySelector(EntitySelectorConfig(domain="sensor", device_class="current"))
+
+
+def _amps_budget_selector() -> NumberSelector:
+    """Return a budget field in amps, to a tenth."""
+    return NumberSelector(
+        NumberSelectorConfig(
+            min=0.1,
+            max=1000,
+            step=0.1,
+            mode=NumberSelectorMode.BOX,
+            unit_of_measurement="A",
+        )
+    )
+
+
+def _budget_in_unit(value: float, *, current_mode: bool) -> float:
+    """Return a budget as stored: tenths of an amp, or whole watts."""
+    return round(float(value), 1) if current_mode else int(value)
+
+
+def _convert_budget(value: float, *, to_current: bool) -> float:
+    """Convert a budget between watts and amps at the nominal voltage."""
+    if to_current:
+        return round(float(value) / NOMINAL_VOLTAGE, 1)
+    return round(float(value) * NOMINAL_VOLTAGE)
 
 
 def _sustained_schema_fields(config_data: dict[str, Any]) -> dict[Any, Any]:
@@ -427,12 +517,61 @@ def _nominal_power_selector() -> NumberSelector:
     )
 
 
-def _build_sensor_edit_schema(initial_data: dict[str, Any]) -> vol.Schema:
+def _amps_fields(
+    initial_data: Mapping[str, Any], *, current_mode: bool
+) -> dict[Any, Any]:
+    """
+    Return the appliance fields that size it in amps.
+
+    The rated current serves the "rated" draw in either unit. The load type
+    and the current sensor mean something only when the balancer measures in
+    amps, so they are shown only then and kept as they are otherwise.
+    """
+    fields: dict[Any, Any] = {
+        vol.Optional(
+            CONF_RATED_CURRENT,
+            description={"suggested_value": initial_data.get(CONF_RATED_CURRENT)},
+        ): NumberSelector(
+            NumberSelectorConfig(
+                min=0,
+                max=100,
+                step=0.1,
+                mode=NumberSelectorMode.BOX,
+                unit_of_measurement="A",
+            )
+        ),
+    }
+    if current_mode:
+        fields[
+            vol.Required(
+                CONF_LOAD_TYPE,
+                default=initial_data.get(CONF_LOAD_TYPE) or DEFAULT_LOAD_TYPE,
+            )
+        ] = SelectSelector(
+            SelectSelectorConfig(
+                options=list(LOAD_TYPES),
+                mode=SelectSelectorMode.LIST,
+                translation_key="load_type",
+            )
+        )
+        fields[
+            vol.Optional(
+                CONF_CURRENT_SENSOR,
+                description={"suggested_value": initial_data.get(CONF_CURRENT_SENSOR)},
+            )
+        ] = _current_sensor_selector()
+    return fields
+
+
+def _build_sensor_edit_schema(
+    initial_data: dict[str, Any], *, current_mode: bool = False
+) -> vol.Schema:
     """
     Build a schema for editing a sensor configuration.
 
     Args:
         initial_data: Current values to use as defaults.
+        current_mode: Whether the entry measures in amps.
 
     Returns:
         A voluptuous schema with the current values as defaults.
@@ -494,6 +633,7 @@ def _build_sensor_edit_schema(initial_data: dict[str, Any]) -> vol.Schema:
     schema_dict[vol.Optional(CONF_NOMINAL_POWER_WATT, default=nominal_power)] = (
         _nominal_power_selector()
     )
+    schema_dict.update(_amps_fields(initial_data, current_mode=current_mode))
 
     return vol.Schema(schema_dict)
 
@@ -571,52 +711,172 @@ def _main_sensor_schema(config_data: dict[str, Any]) -> vol.Schema:
     sensor = config_data.get(CONF_MAIN_POWER_SENSOR)
     budget = config_data.get(CONF_POWER_BUDGET_WATT)
     source = config_data.get(CONF_BUDGET_SOURCE_ENTITY)
+    current_mode = _is_current_mode(config_data)
     fields: dict[Any, Any] = {
         vol.Required(
-            CONF_MAIN_POWER_SENSOR,
-            **({"default": sensor} if sensor is not None else {}),
-        ): _get_power_sensor_selector(),
-        vol.Required(
-            CONF_BUDGET_MODE,
-            default=BUDGET_MODE_SOURCE if source else BUDGET_MODE_FIXED,
+            CONF_MEASURE_UNIT,
+            default=config_data.get(CONF_MEASURE_UNIT) or DEFAULT_MEASURE_UNIT,
         ): SelectSelector(
             SelectSelectorConfig(
-                options=list(BUDGET_MODES),
+                options=list(MEASURE_UNITS),
                 mode=SelectSelectorMode.LIST,
-                translation_key="budget_mode",
+                translation_key="measure_unit",
             )
         ),
         vol.Required(
-            CONF_POWER_BUDGET_WATT,
-            **({"default": budget} if budget is not None else {}),
-        ): int,
-        vol.Required(
-            CONF_COOLDOWN_SECONDS,
-            default=config_data.get(CONF_COOLDOWN_SECONDS, DEFAULT_COOLDOWN_SECONDS),
-        ): _cooldown_selector(),
+            CONF_MAIN_POWER_SENSOR,
+            **({"default": sensor} if sensor is not None else {}),
+        ): _main_meter_selector(),
     }
+    if current_mode:
+        fields[
+            vol.Optional(
+                CONF_VOLTAGE_SENSOR,
+                description={"suggested_value": config_data.get(CONF_VOLTAGE_SENSOR)},
+            )
+        ] = EntitySelector(
+            EntitySelectorConfig(domain="sensor", device_class="voltage")
+        )
+        fields[
+            vol.Required(
+                CONF_FALLBACK_VOLTAGE,
+                default=config_data.get(
+                    CONF_FALLBACK_VOLTAGE, DEFAULT_FALLBACK_VOLTAGE
+                ),
+            )
+        ] = NumberSelector(
+            NumberSelectorConfig(
+                min=100,
+                max=300,
+                step=1,
+                mode=NumberSelectorMode.BOX,
+                unit_of_measurement="V",
+            )
+        )
+    fields.update(
+        {
+            vol.Required(
+                CONF_BUDGET_MODE,
+                default=BUDGET_MODE_SOURCE if source else BUDGET_MODE_FIXED,
+            ): SelectSelector(
+                SelectSelectorConfig(
+                    options=list(BUDGET_MODES),
+                    mode=SelectSelectorMode.LIST,
+                    translation_key="budget_mode",
+                )
+            ),
+            vol.Required(
+                CONF_POWER_BUDGET_WATT,
+                **({"default": budget} if budget is not None else {}),
+            ): _amps_budget_selector() if current_mode else int,
+            vol.Required(
+                CONF_COOLDOWN_SECONDS,
+                default=config_data.get(
+                    CONF_COOLDOWN_SECONDS, DEFAULT_COOLDOWN_SECONDS
+                ),
+            ): _cooldown_selector(),
+        }
+    )
     fields.update(_sustained_schema_fields(config_data))
     return vol.Schema(fields)
 
 
-def _store_main_sensor_input(
-    config_data: dict[str, Any], user_input: dict[str, Any]
-) -> dict[str, str]:
+def _switch_unit(config_data: dict[str, Any], user_input: dict[str, Any]) -> str:
     """
-    Validate the main settings form and store it; return any errors.
+    Change what the entry measures in, converting its budgets at 230 V.
+
+    The budget typed on the same form was entered in the old unit, so it is
+    converted too. Returns a note naming the conversion; the form comes back
+    in the new unit so the budgets can be checked before they are kept.
+    """
+    to_current = user_input[CONF_MEASURE_UNIT] == MEASURE_CURRENT
+    old_unit, new_unit = ("W", "A") if to_current else ("A", "W")
+    typed = user_input.get(CONF_POWER_BUDGET_WATT)
+    before = typed if isinstance(typed, int | float) and typed > 0 else None
+    if before is None:
+        before = config_data.get(CONF_POWER_BUDGET_WATT)
+    config_data[CONF_MEASURE_UNIT] = user_input[CONF_MEASURE_UNIT]
+    config_data[CONF_MAIN_POWER_SENSOR] = user_input[CONF_MAIN_POWER_SENSOR]
+    note = ""
+    if isinstance(before, int | float) and before > 0:
+        after = _convert_budget(before, to_current=to_current)
+        config_data[CONF_POWER_BUDGET_WATT] = after
+        note = f"{before:g} {old_unit} became {after:g} {new_unit}. "
+    source_map = config_data.get(CONF_BUDGET_SOURCE_MAP)
+    if isinstance(source_map, dict) and source_map:
+        config_data[CONF_BUDGET_SOURCE_MAP] = {
+            state: _convert_budget(value, to_current=to_current)
+            for state, value in source_map.items()
+            if isinstance(value, int | float) and value > 0
+        }
+        note += "The budget per supply was converted the same way. "
+    return note
+
+
+def _main_sensor_unit_error(
+    hass: HomeAssistant | None, sensor: str, *, current_mode: bool
+) -> str | None:
+    """Return an error key when the main meter's unit does not fit the mode."""
+    state = hass.states.get(sensor) if hass is not None else None
+    if state is None:
+        return None
+    is_current = state.attributes.get("unit_of_measurement") in CURRENT_UNITS
+    if current_mode and not is_current:
+        return "main_sensor_not_current"
+    if not current_mode and is_current:
+        return "main_sensor_not_power"
+    return None
+
+
+def _store_main_sensor_input(
+    config_data: dict[str, Any],
+    user_input: dict[str, Any],
+    hass: HomeAssistant | None = None,
+) -> tuple[dict[str, str], str]:
+    """
+    Validate the main settings form and store it; return errors and a note.
 
     Choosing a fixed budget forgets the source entity but keeps its per-state
     budgets, so switching back offers them again. A variable budget picks its
-    source on the per-state page that follows.
+    source on the per-state page that follows. Switching the unit stores only
+    the unit, the meter and the converted budgets, and returns a note: the
+    form is shown again in the new unit.
     """
     errors: dict[str, str] = {}
+    unit = user_input.get(CONF_MEASURE_UNIT) or (
+        config_data.get(CONF_MEASURE_UNIT) or DEFAULT_MEASURE_UNIT
+    )
+    if unit != (config_data.get(CONF_MEASURE_UNIT) or MEASURE_POWER):
+        return {}, _switch_unit(config_data, {**user_input, CONF_MEASURE_UNIT: unit})
+    current_mode = unit == MEASURE_CURRENT
     power_budget = user_input.get(CONF_POWER_BUDGET_WATT)
-    if not isinstance(power_budget, int) or power_budget <= 0:
+    valid = (
+        isinstance(power_budget, int | float)
+        if current_mode
+        else isinstance(power_budget, int)
+    )
+    if not valid or power_budget <= 0:
         errors[CONF_POWER_BUDGET_WATT] = "valid_budget_required"
-        return errors
+        return errors, ""
+    unit_error = _main_sensor_unit_error(
+        hass, user_input[CONF_MAIN_POWER_SENSOR], current_mode=current_mode
+    )
+    if unit_error:
+        return {CONF_MAIN_POWER_SENSOR: unit_error}, ""
 
     config_data[CONF_MAIN_POWER_SENSOR] = user_input[CONF_MAIN_POWER_SENSOR]
-    config_data[CONF_POWER_BUDGET_WATT] = power_budget
+    config_data[CONF_POWER_BUDGET_WATT] = _budget_in_unit(
+        power_budget, current_mode=current_mode
+    )
+    if current_mode:
+        voltage_sensor = user_input.get(CONF_VOLTAGE_SENSOR)
+        if voltage_sensor:
+            config_data[CONF_VOLTAGE_SENSOR] = voltage_sensor
+        else:
+            config_data.pop(CONF_VOLTAGE_SENSOR, None)
+        fallback = user_input.get(CONF_FALLBACK_VOLTAGE)
+        if isinstance(fallback, int | float):
+            config_data[CONF_FALLBACK_VOLTAGE] = int(fallback)
     cooldown = user_input.get(CONF_COOLDOWN_SECONDS)
     config_data[CONF_COOLDOWN_SECONDS] = (
         int(cooldown)
@@ -626,7 +886,14 @@ def _store_main_sensor_input(
     _store_sustained_options(config_data, user_input)
     if user_input.get(CONF_BUDGET_MODE, BUDGET_MODE_FIXED) != BUDGET_MODE_SOURCE:
         config_data.pop(CONF_BUDGET_SOURCE_ENTITY, None)
-    return {}
+    return {}, ""
+
+
+def _unit_note(note: str) -> str:
+    """Return the line the main settings show after a unit switch, or none."""
+    if not note:
+        return ""
+    return f"\n\n**Measuring unit changed.** {note}Check the values, then submit."
 
 
 def _wants_variable_budget(user_input: dict[str, Any]) -> bool:
@@ -739,15 +1006,20 @@ def _budget_states_schema(
     }
     if not source:
         return vol.Schema(fields)
+    current_mode = _is_current_mode(config_data)
     for state in states:
         fields[
             vol.Optional(state, description={"suggested_value": prefill.get(state)})
-        ] = NumberSelector(
-            NumberSelectorConfig(
-                min=1,
-                max=1_000_000,
-                step=1,
-                mode=NumberSelectorMode.BOX,
+        ] = (
+            _amps_budget_selector()
+            if current_mode
+            else NumberSelector(
+                NumberSelectorConfig(
+                    min=1,
+                    max=1_000_000,
+                    step=1,
+                    mode=NumberSelectorMode.BOX,
+                )
             )
         )
     fields[vol.Optional(ADD_STATES_FIELD, default=[])] = SelectSelector(
@@ -842,8 +1114,9 @@ class _BudgetStatesStep:
         Typed-in states get a field of their own and the form comes back;
         otherwise at least one budget is needed.
         """
+        current_mode = _is_current_mode(self._config_data)
         entered = {
-            state: int(value)
+            state: _budget_in_unit(value, current_mode=current_mode)
             for state, value in user_input.items()
             if state not in _BUDGET_FORM_KEYS and value not in (None, "")
         }
@@ -867,9 +1140,36 @@ class _BudgetStatesStep:
         return await self._async_return_to_menu()
 
 
+def _amps_settings(
+    user_input: Mapping[str, Any],
+    *,
+    current_mode: bool,
+    previous: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    """
+    Return the appliance's rated current, load type and current sensor.
+
+    The load type and current sensor are on the form only in current mode;
+    otherwise what was stored before is kept.
+    """
+    settings: dict[str, Any] = {}
+    rated = user_input.get(CONF_RATED_CURRENT)
+    if isinstance(rated, int | float) and rated > 0:
+        settings[CONF_RATED_CURRENT] = round(float(rated), 1)
+    source = user_input if current_mode else (previous or {})
+    if source.get(CONF_LOAD_TYPE) in LOAD_TYPES:
+        settings[CONF_LOAD_TYPE] = source[CONF_LOAD_TYPE]
+    if source.get(CONF_CURRENT_SENSOR):
+        settings[CONF_CURRENT_SENSOR] = str(source[CONF_CURRENT_SENSOR])
+    return settings
+
+
 def _process_sensor_input(
     hass: HomeAssistant,
     user_input: dict[str, Any],
+    *,
+    current_mode: bool = False,
+    previous: Mapping[str, Any] | None = None,
 ) -> tuple[dict[str, str], dict[str, Any] | None]:
     """
     Process and validate sensor input.
@@ -877,6 +1177,8 @@ def _process_sensor_input(
     Args:
         hass: Home Assistant instance.
         user_input: User input dictionary.
+        current_mode: Whether the entry measures in amps.
+        previous: The appliance's stored settings, when editing one.
 
     Returns:
         Tuple of (errors dict, processed sensor config or None if errors).
@@ -934,6 +1236,14 @@ def _process_sensor_input(
     if isinstance(nominal_power, (int, float)) and nominal_power > 0:
         sensor_config[CONF_NOMINAL_POWER_WATT] = int(nominal_power)
 
+    sensor_config.update(
+        _amps_settings(user_input, current_mode=current_mode, previous=previous)
+    )
+    if (
+        user_input.get(CONF_POWER_DRAW_MODE) == POWER_DRAW_RATED
+        and CONF_RATED_CURRENT not in sensor_config
+    ):
+        return {CONF_RATED_CURRENT: "rated_current_required"}, None
     sensor_config[CONF_POWER_DRAW_MODE] = resolve_power_draw_mode(user_input)
     if (
         sensor_config[CONF_POWER_DRAW_MODE] == POWER_DRAW_FIXED
@@ -1035,9 +1345,12 @@ class PowerLoadBalancerConfigFlow(_BudgetStatesStep, ConfigFlow, domain=DOMAIN):
             user_input,
         )
         errors: dict[str, str] = {}
+        note = ""
         if user_input is not None:
-            errors = _store_main_sensor_input(self._config_data, dict(user_input))
-            if not errors:
+            errors, note = _store_main_sensor_input(
+                self._config_data, dict(user_input), self.hass
+            )
+            if not errors and not note:
                 if _wants_variable_budget(dict(user_input)):
                     return await self.async_step_budget_states()
                 return await self._async_create()
@@ -1046,6 +1359,7 @@ class PowerLoadBalancerConfigFlow(_BudgetStatesStep, ConfigFlow, domain=DOMAIN):
             step_id="edit_main_sensor",
             data_schema=_main_sensor_schema(self._config_data),
             errors=errors,
+            description_placeholders={"note": _unit_note(note)},
         )
 
     async def _async_return_to_menu(self) -> ConfigFlowResult:
@@ -1149,7 +1463,9 @@ class PowerLoadBalancerOptionsFlow(_BudgetStatesStep, OptionsFlow):
             step_id="appliances",
             data_schema=vol.Schema(schema),
             description_placeholders={
-                "rows": _appliance_rows(entry, self._importances),
+                "rows": _appliance_rows(
+                    entry, self._importances, _restore_size_text(self.hass, entry)
+                ),
             },
         )
 
@@ -1236,9 +1552,12 @@ class PowerLoadBalancerOptionsFlow(_BudgetStatesStep, OptionsFlow):
             user_input,
         )
         errors: dict[str, str] = {}
+        note = ""
         if user_input is not None:
-            errors = _store_main_sensor_input(self._config_data, dict(user_input))
-            if not errors:
+            errors, note = _store_main_sensor_input(
+                self._config_data, dict(user_input), self.hass
+            )
+            if not errors and not note:
                 if _wants_variable_budget(dict(user_input)):
                     return await self.async_step_budget_states()
                 return await self.async_step_init()
@@ -1247,6 +1566,7 @@ class PowerLoadBalancerOptionsFlow(_BudgetStatesStep, OptionsFlow):
             step_id="edit_main_sensor",
             data_schema=_main_sensor_schema(self._config_data),
             errors=errors,
+            description_placeholders={"note": _unit_note(note)},
         )
 
     async def _async_return_to_menu(self) -> ConfigFlowResult:
@@ -1277,8 +1597,11 @@ class ApplianceSubentryFlow(ConfigSubentryFlow):
     ) -> SubentryFlowResult:
         """Add an appliance."""
         errors: dict[str, str] = {}
+        current_mode = _is_current_mode(self._get_entry().data)
         if user_input is not None:
-            errors, appliance = _process_sensor_input(self.hass, user_input)
+            errors, appliance = _process_sensor_input(
+                self.hass, user_input, current_mode=current_mode
+            )
             if appliance is not None:
                 if self._appliance_taken(appliance[CONF_APPLIANCE]):
                     errors[CONF_APPLIANCE] = "appliance_already_configured"
@@ -1291,7 +1614,13 @@ class ApplianceSubentryFlow(ConfigSubentryFlow):
         return self.async_show_form(
             step_id="user",
             data_schema=self.add_suggested_values_to_schema(
-                STEP_ADD_SENSOR_SCHEMA, user_input or {}
+                vol.Schema(
+                    {
+                        **STEP_ADD_SENSOR_SCHEMA.schema,
+                        **_amps_fields({}, current_mode=current_mode),
+                    }
+                ),
+                user_input or {},
             ),
             errors=errors,
         )
@@ -1302,8 +1631,14 @@ class ApplianceSubentryFlow(ConfigSubentryFlow):
         """Edit an appliance; its balancing switch keeps its position."""
         subentry = self._get_reconfigure_subentry()
         errors: dict[str, str] = {}
+        current_mode = _is_current_mode(self._get_entry().data)
         if user_input is not None:
-            errors, appliance = _process_sensor_input(self.hass, user_input)
+            errors, appliance = _process_sensor_input(
+                self.hass,
+                user_input,
+                current_mode=current_mode,
+                previous=subentry.data,
+            )
             if appliance is not None:
                 if self._appliance_taken(
                     appliance[CONF_APPLIANCE], subentry.subentry_id
@@ -1325,7 +1660,8 @@ class ApplianceSubentryFlow(ConfigSubentryFlow):
         return self.async_show_form(
             step_id="reconfigure",
             data_schema=_build_sensor_edit_schema(
-                dict(subentry.data) if user_input is None else user_input
+                dict(subentry.data) if user_input is None else user_input,
+                current_mode=current_mode,
             ),
             errors=errors,
         )

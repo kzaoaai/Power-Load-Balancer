@@ -124,6 +124,29 @@ def validate_entity_state(hass: HomeAssistant, entity_id: str) -> State:
     return state
 
 
+def convert_current_to_amps(current: float, state: State) -> float:
+    """
+    Convert a current reading to amps based on its unit of measurement.
+
+    A, mA and kA are scaled; a missing unit is taken as amps. An unknown unit
+    is reported and taken as amps, the way an unknown power unit is taken as
+    watts.
+    """
+    unit_raw = str(state.attributes.get("unit_of_measurement") or "A")
+    if unit_raw == "mA":
+        return current / 1000
+    if unit_raw == "kA":
+        return current * 1000
+    if unit_raw.lower() in ("a", "amp", "amps", "ampere", "amperes"):
+        return current
+    _LOGGER.warning(
+        "Unknown current unit '%s' for entity %s, assuming amps",
+        unit_raw,
+        state.entity_id,
+    )
+    return current
+
+
 def convert_power_to_watts(power: float, state: State) -> float:
     """
     Convert power value to watts based on unit of measurement.

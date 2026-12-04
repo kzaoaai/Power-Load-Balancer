@@ -7,14 +7,20 @@ This module handles all power sensor tracking, state changes, and power calculat
 from __future__ import annotations
 
 import logging
+import math
 from typing import TYPE_CHECKING, Any
 
 from homeassistant.const import CONF_ENTITY_ID
 
-from .const import CONF_APPLIANCE
+from .const import CONF_APPLIANCE, CONF_CURRENT_SENSOR
 from .context_logger import ContextLogger
 from .exceptions import PowerSensorError
-from .validation import convert_power_to_watts, validate_power_value
+from .units import UnitModel
+from .validation import (
+    convert_current_to_amps,
+    convert_power_to_watts,
+    validate_power_value,
+)
 
 if TYPE_CHECKING:
     from homeassistant.core import HomeAssistant
@@ -36,7 +42,8 @@ class PowerMonitor:
         hass: HomeAssistant,
         main_power_sensor_entity_id: str,
         monitored_sensors: list[dict[str, Any]],
-        power_budget: int,
+        power_budget: float,
+        units: UnitModel | None = None,
     ) -> None:
         """
         Initialize the PowerMonitor.
@@ -45,7 +52,9 @@ class PowerMonitor:
             hass: Home Assistant instance.
             main_power_sensor_entity_id: Entity ID of the main power sensor.
             monitored_sensors: List of monitored sensor configurations.
-            power_budget: Maximum power budget in watts.
+            power_budget: Maximum power budget in engine units.
+            units: How readings become engine units (watts in power mode,
+                amps x 230 in current mode).
 
         """
         self.hass = hass
@@ -53,10 +62,51 @@ class PowerMonitor:
         self._monitored_sensors = monitored_sensors
         self._power_budget = power_budget
         self._effective_budget: float = float(power_budget)
+        self._units = units or UnitModel()
+        # Appliance readings in engine units, which is what balancing uses,
+        # and as raw watts, which is what learning uses.
         self._current_sensor_power: dict[str, float] = {}
+        self._sensor_watts: dict[str, float] = {}
         self._estimated_total_power: float = 0.0
 
-    def set_power_budget(self, power_budget: int) -> None:
+    def _current_of(self, sensor_id: str) -> float | None:
+        """
+        Return the appliance's own current reading in amps, or None.
+
+        Only in current mode, and only for an appliance configured with a
+        current sensor that reads a finite, non-negative number.
+        """
+        if not self._units.current_mode:
+            return None
+        current_sensor = next(
+            (
+                config.get(CONF_CURRENT_SENSOR)
+                for config in self._monitored_sensors
+                if config.get(CONF_ENTITY_ID) == sensor_id
+            ),
+            None,
+        )
+        if not current_sensor:
+            return None
+        state = self.hass.states.get(current_sensor)
+        if state is None:
+            return None
+        try:
+            value = float(state.state)
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(value) or value < 0:
+            return None
+        return convert_current_to_amps(value, state)
+
+    def _store_reading(self, sensor_id: str, watts: float) -> None:
+        """Keep an appliance reading as raw watts and in engine units."""
+        self._sensor_watts[sensor_id] = watts
+        self._current_sensor_power[sensor_id] = self._units.live(
+            watts, self._current_of(sensor_id)
+        )
+
+    def set_power_budget(self, power_budget: float) -> None:
         """Update the power budget at runtime."""
         self._power_budget = power_budget
 
@@ -74,6 +124,7 @@ class PowerMonitor:
     def initialize_power_tracking(self) -> None:
         """Initialize power tracking by reading initial sensor states."""
         self._current_sensor_power = {}
+        self._sensor_watts = {}
 
         main_sensor_state = self.hass.states.get(self._main_power_sensor_entity_id)
         if main_sensor_state is not None and main_sensor_state.state not in (
@@ -82,7 +133,7 @@ class PowerMonitor:
         ):
             try:
                 raw_power = float(main_sensor_state.state)
-                self._estimated_total_power = convert_power_to_watts(
+                self._estimated_total_power = self._units.meter(
                     raw_power, main_sensor_state
                 )
                 _LOGGER.debug(
@@ -109,7 +160,7 @@ class PowerMonitor:
                 try:
                     raw_power = float(state.state)
                     power = convert_power_to_watts(raw_power, state)
-                    self._current_sensor_power[sensor_entity_id] = power
+                    self._store_reading(sensor_entity_id, power)
                     _LOGGER.debug(
                         "Initial power for %s: %s W (raw: %s %s)",
                         sensor_entity_id,
@@ -151,13 +202,17 @@ class PowerMonitor:
 
             if new_state is None or new_state.state in ("unknown", "unavailable"):
                 logger.debug("Ignoring invalid state for sensor", entity_id=entity_id)
-                if entity_id in self._current_sensor_power:
-                    self._current_sensor_power.pop(entity_id, None)
+                self._current_sensor_power.pop(entity_id, None)
+                self._sensor_watts.pop(entity_id, None)
                 return
 
             try:
                 power = validate_power_value(new_state.state, entity_id)
-                power_watts = convert_power_to_watts(power, new_state)
+                power_watts = (
+                    self._units.meter(power, new_state)
+                    if entity_id == self._main_power_sensor_entity_id
+                    else convert_power_to_watts(power, new_state)
+                )
 
                 logger.debug(
                     "Power sensor changed",
@@ -182,7 +237,7 @@ class PowerMonitor:
                     total_power=self._estimated_total_power,
                 )
             else:
-                self._current_sensor_power[entity_id] = power_watts
+                self._store_reading(entity_id, power_watts)
 
             on_change_callback()
 
@@ -202,7 +257,7 @@ class PowerMonitor:
             sensor_config: Configuration dictionary for the sensor.
 
         Returns:
-            Power consumption in watts, or 0.0 if unavailable.
+            Power consumption in engine units, or 0.0 if unavailable.
 
         """
         sensor_id = sensor_config.get(CONF_ENTITY_ID)
@@ -224,14 +279,16 @@ class PowerMonitor:
             )
             return 0.0
         else:
-            return current_power if current_power > 0 else 0.0
+            if current_power <= 0:
+                return 0.0
+            return self._units.live(current_power, self._current_of(sensor_id))
 
     def would_exceed_budget(self, power_to_add: float) -> bool:
         """
         Check if adding the given power would exceed the effective budget.
 
         Args:
-            power_to_add: Power in watts to potentially add.
+            power_to_add: Power in engine units to potentially add.
 
         Returns:
             True if adding the power would exceed the effective budget.
@@ -247,7 +304,7 @@ class PowerMonitor:
 
         Args:
             sensor_config: Configuration dictionary for the sensor.
-            power_to_add: Power in watts to add to the estimate.
+            power_to_add: Power in engine units to add to the estimate.
 
         """
         self._estimated_total_power += power_to_add
@@ -265,7 +322,7 @@ class PowerMonitor:
         Reduce the estimated total power.
 
         Args:
-            power_to_reduce: Power in watts to subtract from the estimate.
+            power_to_reduce: Power in engine units to subtract from the estimate.
 
         """
         self._estimated_total_power -= power_to_reduce
@@ -285,6 +342,7 @@ class PowerMonitor:
         """
         if sensor_id in self._current_sensor_power:
             power = self._current_sensor_power.pop(sensor_id)
+            self._sensor_watts.pop(sensor_id, None)
             self._estimated_total_power -= power
             _LOGGER.debug(
                 "Removed sensor %s with power %s W from tracking",
@@ -300,17 +358,21 @@ class PowerMonitor:
             sensor_id: Entity ID of the sensor.
 
         Returns:
-            Power in watts, or 0.0 if not tracked.
+            Power in engine units, or 0.0 if not tracked.
 
         """
         return self._current_sensor_power.get(sensor_id, 0.0)
+
+    def get_sensor_watts(self, sensor_id: str) -> float:
+        """Return a sensor's last reading as raw watts, for learning."""
+        return self._sensor_watts.get(sensor_id, 0.0)
 
     def get_total_house_power(self) -> float:
         """
         Get the current total house power.
 
         Returns:
-            Total power consumption in watts.
+            Total power consumption in engine units.
 
         """
         return self._estimated_total_power
@@ -318,12 +380,14 @@ class PowerMonitor:
     def clear_tracking(self) -> None:
         """Clear all power tracking data."""
         self._current_sensor_power.clear()
+        self._sensor_watts.clear()
         self._estimated_total_power = 0.0
 
     def get_diagnostics_snapshot(self) -> dict[str, Any]:
         """Return runtime diagnostics data for troubleshooting."""
         return {
             "main_power_sensor_entity_id": self._main_power_sensor_entity_id,
+            "engine_unit": "A x 230" if self._units.current_mode else "W",
             "power_budget_watt": self._power_budget,
             "effective_budget_watt": self._effective_budget,
             "estimated_total_power_watt": self._estimated_total_power,

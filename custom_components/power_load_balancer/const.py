@@ -29,6 +29,40 @@ CONF_DEVICE_COOLDOWN = "device_cooldown"
 CONF_NOMINAL_POWER_WATT = "nominal_power_watt"
 CONF_POWER_DRAW_MODE = "power_draw_mode"
 
+# What the balancer counts in. Power (W or VA) is the default and the
+# behaviour of every release before 2.2. Current (A) suits a supply limited by
+# breakers: the main meter and every budget are amps, and each appliance's
+# watts become amps at the voltage it gets. Stored budgets keep their
+# power_budget_watt key names and are read in this unit.
+CONF_MEASURE_UNIT = "measure_unit"
+MEASURE_POWER = "power"
+MEASURE_CURRENT = "current"
+MEASURE_UNITS = (MEASURE_POWER, MEASURE_CURRENT)
+DEFAULT_MEASURE_UNIT = MEASURE_POWER
+CONF_VOLTAGE_SENSOR = "voltage_sensor"
+CONF_FALLBACK_VOLTAGE = "fallback_voltage"
+# Nameplates are rated at this voltage, and a unit switch converts budgets
+# at it.
+NOMINAL_VOLTAGE = 230.0
+DEFAULT_FALLBACK_VOLTAGE = 230
+# A voltage reading outside this range (an outage reading 0, a sensor in mV,
+# a glitch) is ignored and the last good one kept.
+VOLTAGE_MIN_VALID = 100.0
+VOLTAGE_MAX_VALID = 300.0
+# Per appliance, used only when measuring in amps. A resistive load (heating
+# element) draws less current when the voltage sags; a constant-power load
+# (inverter AC, charger) draws more. It decides how a size in watts becomes
+# amps while the appliance is off, and how learned readings are kept.
+CONF_LOAD_TYPE = "load_type"
+LOAD_RESISTIVE = "resistive"
+LOAD_CONSTANT_POWER = "constant_power"
+LOAD_TYPES = (LOAD_RESISTIVE, LOAD_CONSTANT_POWER)
+DEFAULT_LOAD_TYPE = LOAD_RESISTIVE
+# Optional per appliance: a sensor reading its current in amps. While the
+# appliance runs, its reading is the appliance's draw in amps.
+CONF_CURRENT_SENSOR = "current_sensor"
+CONF_RATED_CURRENT = "rated_current"
+
 # Each appliance is a config subentry of this type. Its data is the per-
 # appliance settings plus whether it is balanced at all, which its switch
 # flips: an appliance put away for the season keeps its settings and learned
@@ -51,7 +85,11 @@ DEFAULT_NOMINAL_POWER_WATT = 0
 # value and learned when it does not, so nothing changes on upgrade.
 POWER_DRAW_LEARN = "learn"
 POWER_DRAW_FIXED = "fixed"
-POWER_DRAW_MODES = (POWER_DRAW_LEARN, POWER_DRAW_FIXED)
+# The current printed on the appliance's label, in amps. Offered when the
+# balancer measures in amps: it covers a compressor's power factor, which
+# watts miss.
+POWER_DRAW_RATED = "rated"
+POWER_DRAW_MODES = (POWER_DRAW_LEARN, POWER_DRAW_FIXED, POWER_DRAW_RATED)
 DEFAULT_POWER_DRAW_MODE = POWER_DRAW_LEARN
 
 # Learning keeps the most recent readings taken while the appliance ran and

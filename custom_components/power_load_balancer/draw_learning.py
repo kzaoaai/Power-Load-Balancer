@@ -16,6 +16,7 @@ from typing import Any
 from .const import (
     CONF_NOMINAL_POWER_WATT,
     CONF_POWER_DRAW_MODE,
+    CONF_RATED_CURRENT,
     LEARN_MIN_SAMPLES,
     LEARN_PERCENTILE,
     LEARN_RUNNING_FLOOR_WATT,
@@ -23,18 +24,27 @@ from .const import (
     POWER_DRAW_FIXED,
     POWER_DRAW_LEARN,
     POWER_DRAW_MODES,
+    POWER_DRAW_RATED,
 )
 
 
 def resolve_power_draw_mode(sensor_config: dict[str, Any]) -> str:
     """
-    Return whether an appliance's draw is learned or fixed.
+    Return whether an appliance's draw is learned, fixed or rated.
 
     An appliance configured before the choice existed has no mode: it is fixed
     when it carries a nameplate value, learned when it does not, so an upgrade
-    changes nothing for it.
+    changes nothing for it. Rated without a rated current falls back the same
+    way.
     """
     mode = sensor_config.get(CONF_POWER_DRAW_MODE)
+    if mode == POWER_DRAW_RATED:
+        try:
+            if float(sensor_config.get(CONF_RATED_CURRENT) or 0) > 0:
+                return POWER_DRAW_RATED
+        except (TypeError, ValueError):
+            pass
+        mode = None
     if mode in POWER_DRAW_MODES:
         return str(mode)
     try:
