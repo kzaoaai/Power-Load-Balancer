@@ -77,9 +77,9 @@ async def test_the_settings_list_appliances_in_shed_order(hass, world, setup_bal
     assert result["type"] is FlowResultType.FORM
     assert result["step_id"] == "appliances"
     assert result["description_placeholders"]["rows"].splitlines() == [
-        "| 1 | Upstairs Tank | 1 |",
-        "| 2 | Spare Heater \\| Garage | 1 |",
-        "| - | Downstairs Tank | 2 |",
+        "| 1 | Upstairs Tank | 1 | **180 s** |",
+        "| 2 | Spare Heater \\| Garage | 1 | 120 s |",
+        "| - | Downstairs Tank | 2 | **180 s** |",
     ]
 
     result = await hass.config_entries.options.async_configure(result["flow_id"], {})
@@ -96,7 +96,7 @@ def test_every_language_has_the_table_and_no_last_resort() -> None:
         step = strings["options"]["step"]
         assert "appliances" in step["init"]["menu_options"], path.name
         assert "{rows}" in step["appliances"]["description"], path.name
-        assert "|:-:|:--|:-:|" in step["appliances"]["description"], path.name
+        assert "|:-:|:--|:-:|:-:|" in step["appliances"]["description"], path.name
         assert "last_resort" not in text, path.name
 
 
@@ -151,9 +151,9 @@ async def test_changing_a_value_reorders_the_table_before_anything_is_saved(
     result = await hass.config_entries.options.async_configure(result["flow_id"], moved)
     assert result["step_id"] == "appliances", "a changed value left the table"
     assert result["description_placeholders"]["rows"].splitlines() == [
-        "| 1 | Spare Heater | 1 |",
-        "| 2 | Downstairs Tank | 2 |",
-        "| 3 | Upstairs Tank | 3 |",
+        "| 1 | Spare Heater | 1 | 120 s |",
+        "| 2 | Downstairs Tank | 2 | **180 s** |",
+        "| 3 | Upstairs Tank | 3 | **180 s** |",
     ]
     assert _importances(entry)["Upstairs Tank"] == 1, "saved before Save"
 
@@ -180,6 +180,11 @@ async def test_save_writes_every_moved_importance_with_one_reload(
     result = await hass.config_entries.options.async_configure(
         result["flow_id"], {"next_step_id": "appliances"}
     )
+    assert result["description_placeholders"]["rows"].splitlines() == [
+        "| 1 | Upstairs Tank | 1 | **180 s** |",
+        "| 2 | Downstairs Tank | 2 | **180 s** |",
+        "| 3 | Spare Heater | 3 | 30 s |",
+    ], "the table shows the cooldown staged in the main settings"
     moved = {"Upstairs Tank": 3, "Downstairs Tank": 2, "Spare Heater": 1}
     result = await hass.config_entries.options.async_configure(result["flow_id"], moved)
     result = await hass.config_entries.options.async_configure(result["flow_id"], moved)

@@ -20,6 +20,7 @@ import math
 from typing import TYPE_CHECKING, Any
 
 from .const import (
+    LEARN_RUNNING_FLOOR_WATT,
     LOAD_CONSTANT_POWER,
     NOMINAL_VOLTAGE,
     VOLTAGE_MAX_VALID,
@@ -106,12 +107,16 @@ class UnitModel:
         """
         Return a running appliance's draw in engine units.
 
-        Its own current reading where it has one; otherwise its watts at the
-        voltage it gets, which is its current whatever kind of load it is.
+        Its own current reading where it has one and its watts say it is
+        running (the learner's floor); otherwise its watts at the voltage it
+        gets, which is its current whatever kind of load it is. A current
+        sensor can lag its power sensor: a shed AC's cloud reading held its
+        last amps for two minutes after its watts read 0, which would make the
+        shed look as if it had failed.
         """
         if not self.current_mode:
             return watts
-        if amps is not None:
+        if amps is not None and watts >= LEARN_RUNNING_FLOOR_WATT:
             return amps * NOMINAL_VOLTAGE
         return watts * NOMINAL_VOLTAGE / self.voltage
 

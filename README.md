@@ -15,7 +15,7 @@ A Home Assistant custom integration to prevent exceeding your household's power 
 -   Provides a control switch entity to easily enable or disable the load balancing function.
 -   Includes a sensor entity to log balancing events (e.g., which appliance was turned off and why).
 -   **Sustained-load shedding**: sheds one appliance at a time once the load has stayed above a set percentage of the budget for a set time, on apparent power (VA) as well as watts.
--   **Measure in amps** (optional): for a supply limited by breakers, the main meter and every budget can be in amps. Each appliance's watts become amps at the voltage it gets, by its load type: a resistive heater draws less current in a voltage sag, a constant-power load more. An appliance can also be sized by the rated current on its label, or read from its own current sensor.
+-   **Measure in amps** (optional): for a supply limited by breakers, the main meter and every budget can be in amps. Each appliance's watts become amps at the voltage it gets, by its load type: a resistive heater draws less current in a voltage sag, a constant-power load more. An appliance can also be sized by the rated current on its label, or read from its own current sensor while its watts show it running.
 -   **Water heaters**: `water_heater` entities are supported; a `generic_water_heater` tank is shed through that integration's own shed and release services, so the shed is not mistaken for a manual change.
 -   **Restart-safe**: what the balancer has shed, and the mode to give back, is saved and taken back after a restart or reload.
 -   **Fixed or variable budget**: in the main settings, the budget is either one figure or variable. A variable budget follows another entity (a sensor, select or input select, for example one naming the supply carrying the house), picked on the next page together with a budget per state. Once the entity is picked, that page offers a field for every state the entity declares, was seen reporting in the last 30 days, or reports now, and states can be added by hand. A lower budget applies at once; a higher one after a configurable delay. A state left blank keeps the current budget.
@@ -80,7 +80,7 @@ After installation (and a restart if requested):
     *   its **Importance**: the lowest is shed first and restored last, 10 is kept on longest; equal importance keeps the order the appliances were added in;
     *   its **Power draw**: learned from its sensor (the default), a fixed value in watts, or its rated current in amps;
     *   when measuring in amps: its **Load type** (resistive or constant power) and optionally its own **Current sensor**;
-    *   optionally a name and its own cooldown.
+    *   optionally a name and its own cooldown (the **Appliances and shed order** table shows each appliance's cooldown, its own in bold).
 6.  Each appliance's row has edit and delete; notifications and the main settings are under **Configure** on the balancer itself, where **Appliances and shed order** lists every appliance in the order it is shed, with an importance box for each: change them to reorder the appliances side by side, and **Save** applies every change with a single reload.
 
 Upgrading from 1.x moves the configured appliances into subentries automatically, all with balancing on. The move is one-way: going back to a 1.x release afterwards finds no appliances.

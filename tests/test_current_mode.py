@@ -199,6 +199,29 @@ async def test_a_running_appliance_reads_its_own_current_sensor(hass, current_mo
     assert monitor.get_sensor_power(UPSTAIRS_POWER) == pytest.approx(1800 * 230 / 200)
 
 
+async def test_a_current_sensor_counts_only_while_the_watts_say_running(
+    hass, current_mode
+):
+    """A current sensor lagging an appliance that stopped is not its draw."""
+    tank = {**ladder()[0], "current_sensor": UPSTAIRS_CURRENT}
+    entry = await current_mode(power_sensors=[tank, *ladder()[1:]])
+    balancer = balancer_of(hass, entry)
+    monitor = balancer._power_monitor
+    hass.states.async_set(VOLTAGE, "200", {"unit_of_measurement": "V"})
+    hass.states.async_set(UPSTAIRS_CURRENT, "5.4", {"unit_of_measurement": "A"})
+    hass.states.async_set(UPSTAIRS_POWER, "0", {"unit_of_measurement": "W"})
+    await hass.async_block_till_done()
+    assert monitor.get_sensor_power(UPSTAIRS_POWER) == 0
+
+    hass.states.async_set(UPSTAIRS_POWER, "20", {"unit_of_measurement": "W"})
+    await hass.async_block_till_done()
+    assert monitor.get_sensor_power(UPSTAIRS_POWER) == pytest.approx(20 * 230 / 200)
+
+    hass.states.async_set(UPSTAIRS_POWER, "1200", {"unit_of_measurement": "W"})
+    await hass.async_block_till_done()
+    assert monitor.get_sensor_power(UPSTAIRS_POWER) == pytest.approx(5.4 * 230)
+
+
 async def test_a_resistive_reading_is_learned_at_230_v(hass, current_mode):
     """A tank read at 207 V is learned as what it draws at 230 V."""
     entry = await current_mode()

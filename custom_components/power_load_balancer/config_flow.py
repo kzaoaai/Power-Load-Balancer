@@ -169,16 +169,32 @@ def _appliances_in_shed_order(
     return ranked
 
 
+def _cooldown_cell(subentry: ConfigSubentry, cooldown: int) -> str:
+    """
+    Return how long the balancer holds an appliance off after shedding it.
+
+    An appliance's own override (any value above zero, as the balancer reads
+    it) is shown in bold; the rest wait out the cooldown from the main
+    settings.
+    """
+    own = subentry.data.get(CONF_DEVICE_COOLDOWN)
+    if isinstance(own, int | float) and own > 0:
+        return f"**{int(own)} s**"
+    return f"{cooldown} s"
+
+
 def _appliance_rows(
     entry: ConfigEntry,
     importances: Mapping[str, float] | None = None,
     size_of: Callable[[str], str] | None = None,
+    cooldown: int = DEFAULT_COOLDOWN_SECONDS,
 ) -> str:
     """
     Return the appliance table's rows; the header lives in the translation.
 
     An appliance whose balancing is off shows a dash for its rank. When
     measuring in amps, each name carries what a restore of it reserves now.
+    The last column is its cooldown: its own override, else `cooldown`.
     """
 
     def _name(subentry: ConfigSubentry) -> str:
@@ -187,12 +203,19 @@ def _appliance_rows(
 
     rows = [
         f"| {rank if rank is not None else '-'} "
-        f"| {_table_cell(_name(subentry))} | {importance:g} |"
+        f"| {_table_cell(_name(subentry))} | {importance:g} "
+        f"| {_cooldown_cell(subentry, cooldown)} |"
         for rank, subentry, importance in _appliances_in_shed_order(
             entry, importances or {}
         )
     ]
-    return "\n".join(rows) or "| - | - | - |"
+    return "\n".join(rows) or "| - | - | - | - |"
+
+
+def _global_cooldown(config_data: Mapping[str, Any]) -> int:
+    """Return the main settings' cooldown in seconds, as the balancer reads it."""
+    value = config_data.get(CONF_COOLDOWN_SECONDS)
+    return int(value) if isinstance(value, int | float) else DEFAULT_COOLDOWN_SECONDS
 
 
 def _restore_size_text(
@@ -669,7 +692,7 @@ def _get_friendly_name_for_entity(hass: HomeAssistant, entity_id: str) -> str | 
     if entity.device_id:
         device_registry: DeviceRegistry | None = async_get_device_registry(hass)
         if device_registry is not None:
-            device = device_registry.devices.get(entity.device_id)
+            device = device_registry.async_get(entity.device_id)
             if device is not None and device.name:
                 result = device.name
 
@@ -1464,7 +1487,10 @@ class PowerLoadBalancerOptionsFlow(_BudgetStatesStep, OptionsFlow):
             data_schema=vol.Schema(schema),
             description_placeholders={
                 "rows": _appliance_rows(
-                    entry, self._importances, _restore_size_text(self.hass, entry)
+                    entry,
+                    self._importances,
+                    _restore_size_text(self.hass, entry),
+                    _global_cooldown(self._config_data),
                 ),
             },
         )

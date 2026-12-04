@@ -22,7 +22,7 @@
 
 ## Test and lint
 
-- `./scripts/test` runs the suite (202 tests). It needs `.venv` on Python
+- `./scripts/test` runs the suite (203 tests). It needs `.venv` on Python
   3.14, built from `requirements_test.txt` as `AGENTS.md` describes (harness
   0.13.375 = HA 2026.10.4; the 3.12 / HA 2025.1 harness had no subentries).
 - `uvx ruff@<version pinned in requirements.txt> check .` reports 24
@@ -61,7 +61,7 @@ Production installs the fork through the Home Assistant Marketplace
 
 ## Current state and open items
 
-- Latest release: **v2.2.0**. Release notes on GitHub carry the per-version
+- Latest release: **v2.2.1**. Release notes on GitHub carry the per-version
   history; what follows is the shape of the code now.
 - **Appliances are config subentries** of type `appliance` (unique id = the
   appliance entity; data = the per-appliance dict plus `balancing_enabled`).
@@ -109,7 +109,9 @@ Production installs the fork through the Home Assistant Marketplace
   margin keeps its meaning and conversion happens only at the edges: the
   meter reading (`UnitModel.meter`), budgets (`budget`, stored keys keep
   their `_watt` names and hold amps in current mode), appliance live
-  readings (`live`: its own `current_sensor`, else watts x 230 / voltage),
+  readings (`live`: its own `current_sensor` while its watts are at least
+  the 50 W running floor, else watts x 230 / voltage; a cloud current
+  reading lagged a shed AC by 2 minutes),
   sizes while off (`reference` by `load_type`: resistive scales with V,
   constant power with 1/V; `rated` = label amps x 230) and texts (`fmt`).
   The power monitor keeps raw watts beside engine units for the learner,
@@ -123,7 +125,9 @@ Production installs the fork through the Home Assistant Marketplace
   shed order, save). The appliances step is a Markdown table built from
   `shed_order` in `balancing_engine.py`, the ladder's own sort, so it
   cannot disagree with what is shed (the header lives in the
-  translations, only the rows are a placeholder), plus one importance
+  translations, only the rows are a placeholder), and a
+  cooldown column (the appliance's own override in bold, else the staged
+  main-settings cooldown), plus one importance
   box per appliance labelled with its title (boxes, not sliders: a slider
   takes three times the height). Changed values are staged
   in the flow and re-sort the table; Save writes them to their subentries
