@@ -39,7 +39,10 @@ from custom_components.power_load_balancer.validation import (
 )
 from tests.conftest import (
     ARM_LEVEL,
+    BUDGET,
     DOWNSTAIRS,
+    DOWNSTAIRS_POWER,
+    MAIN_SENSOR,
     TANK_VA,
     UPSTAIRS,
     UPSTAIRS_POWER,
@@ -218,6 +221,85 @@ async def test_a_silent_meter_pauses_balancing_until_it_reports(  # noqa: PLR091
     await hold(hass, 3000, 20, clock)
     log = hass.states.get(LOG_SENSOR).attributes["events"]
     assert any("reporting again" in line for line in log), log
+
+
+async def test_an_unknown_meter_pauses_balancing_until_it_reports(
+    hass, world, clock, setup_balancer, register_shed_platform
+):
+    """
+    A meter that turns unknown leaves its last number in the power monitor.
+
+    That number must not drive a shed or a restore while the meter is blind;
+    an appliance report used to run the whole balance against it.
+    """
+    register_shed_platform(UPSTAIRS, DOWNSTAIRS)
+    entry = await setup_balancer()
+    hass.states.async_set(UPSTAIRS, "electric", {"operation_list": ["electric", "off"]})
+    hass.states.async_set(UPSTAIRS_POWER, str(TANK_VA), {"unit_of_measurement": "W"})
+    await hold(hass, 3000, 20, clock)
+    world.clear()
+
+    hass.states.async_set(MAIN_SENSOR, "unknown")
+    await hass.async_block_till_done()
+    balancer = balancer_of(hass, entry)
+    balancer._power_monitor._estimated_total_power = BUDGET + 1000
+    hass.states.async_set(DOWNSTAIRS_POWER, "1", {"unit_of_measurement": "W"})
+    await hass.async_block_till_done()
+
+    assert world.of(UPSTAIRS) == [], "shed on the reading left by an unknown meter"
+    log = hass.states.get(LOG_SENSOR).attributes["events"]
+    assert any("is unknown; balancing paused" in line for line in log), log
+
+    await hold(hass, 3000, 20, clock)
+    log = hass.states.get(LOG_SENSOR).attributes["events"]
+    assert any("reporting again" in line for line in log), log
+
+
+async def test_a_meter_unknown_from_startup_pauses_silently(
+    hass, world, setup_balancer, register_shed_platform
+):
+    """Before its first reading the meter pauses balancing without a notice."""
+    register_shed_platform(UPSTAIRS, DOWNSTAIRS)
+    hass.states.async_set(MAIN_SENSOR, "unknown")
+    entry = await setup_balancer()
+    balancer = balancer_of(hass, entry)
+
+    assert balancer._check_meter_stale() is True
+    log = hass.states.get(LOG_SENSOR).attributes.get("events", [])
+    assert not any("balancing paused" in line for line in log), log
+
+
+async def test_a_restore_keeps_its_reservation_until_its_sensor_shows_it(
+    hass, setup_balancer
+):
+    """
+    A restored tank that is not drawing yet keeps its draw held back.
+
+    The headroom check used to read the nameplate when the sensor showed 0,
+    so every restore looked settled the moment it landed.
+    """
+    entry = await setup_balancer(power_sensors=ladder(upstairs_nameplate=TANK_VA))
+    balancer = balancer_of(hass, entry)
+    controller = balancer._appliance_controller
+    hass.states.async_set(UPSTAIRS_POWER, "0", {"unit_of_measurement": "W"})
+    await hass.async_block_till_done()
+
+    controller.note_restore_settling(UPSTAIRS, TANK_VA)
+    assert balancer._settling_power() == TANK_VA
+    assert controller.settling_power(controller.power_of) == TANK_VA
+
+    hass.states.async_set(UPSTAIRS_POWER, str(TANK_VA), {"unit_of_measurement": "W"})
+    await hass.async_block_till_done()
+    assert balancer._settling_power() == 0
+
+
+async def test_a_timer_restore_waits_while_the_meter_is_blind(hass, setup_balancer):
+    """The cooldown timer must not restore against a meter that is unknown."""
+    entry = await setup_balancer()
+    balancer = balancer_of(hass, entry)
+    hass.states.async_set(MAIN_SENSOR, "unknown")
+    await hass.async_block_till_done()
+    assert balancer._appliance_controller.meter_paused() is True
 
 
 async def test_a_timer_restore_does_not_cancel_itself(

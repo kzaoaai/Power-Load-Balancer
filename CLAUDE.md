@@ -22,7 +22,7 @@
 
 ## Test and lint
 
-- `./scripts/test` runs the suite (176 tests). It needs `.venv` on Python
+- `./scripts/test` runs the suite (180 tests). It needs `.venv` on Python
   3.14, built from `requirements_test.txt` as `AGENTS.md` describes (harness
   0.13.375 = HA 2026.10.4; the 3.12 / HA 2025.1 harness had no subentries).
 - `uvx ruff@<version pinned in requirements.txt> check .` reports 24
@@ -61,7 +61,7 @@ Production installs the fork through the Home Assistant Marketplace
 
 ## Current state and open items
 
-- Latest release: **v2.1.5**. Release notes on GitHub carry the per-version
+- Latest release: **v2.1.6**. Release notes on GitHub carry the per-version
   history; what follows is the shape of the code now.
 - **Appliances are config subentries** of type `appliance` (unique id = the
   appliance entity; data = the per-appliance dict plus `balancing_enabled`).
@@ -98,7 +98,11 @@ Production installs the fork through the Home Assistant Marketplace
   appliance twice or two at once. Draw is
   learned (95th percentile of the last 500 running readings >= 50 W, used
   from 20) or fixed per appliance; no `power_draw_mode` means fixed when a
-  nameplate is set. Balancing pauses while the meter is silent 5 minutes.
+  nameplate is set. Balancing pauses while the meter is silent 5 minutes
+  or is unknown/unavailable (silently before its first valid reading),
+  on the meter path and the cooldown timer alike. A restore stays
+  reserved until its own sensor shows the draw: settling reads the raw
+  sensor, never the nameplate/learned fallback.
 - Options flow: native menu (main settings, notifications, appliances and
   shed order, save). The appliances step is a Markdown table built from
   `shed_order` in `balancing_engine.py`, the ladder's own sort, so it

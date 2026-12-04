@@ -104,6 +104,7 @@ class ApplianceController:
         self._restores_in_flight: dict[str, float] = {}
         self.learner = DrawLearner()
         self.power_of: Callable[[str], float] = lambda _entity_id: 0.0
+        self.meter_paused: Callable[[], bool] = lambda: False
         self._last_restore_at: float | None = None
         self._store: Store[dict[str, Any]] | None = None
 
@@ -1038,6 +1039,14 @@ class ApplianceController:
                     if appliance_state and appliance_state.state != "off":
                         logger.debug(
                             "Appliance is no longer off, cancelling auto turn-on",
+                            entity_id=entity_to_restore,
+                        )
+                        return
+
+                    if self.meter_paused():
+                        logger.debug(
+                            "Auto turn-on deferred: the main meter cannot be "
+                            "trusted; the meter path restores it once it can",
                             entity_id=entity_to_restore,
                         )
                         return

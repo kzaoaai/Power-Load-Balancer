@@ -207,6 +207,8 @@ class PowerLoadBalancer:
         self._unverified_sheds: set[str] = set()
         self._last_tick_sweep: float | None = None
         self._meter_stale = False
+        self._meter_stale_announced = False
+        self._meter_seen = False
         self._budget_lowered_at: float | None = None
         self._budget_entity: Any = None
         self._budget_source_entity: str | None = (
@@ -249,7 +251,8 @@ class PowerLoadBalancer:
             self._global_cooldown_seconds,
             self._event_dispatcher,
         )
-        self._appliance_controller.power_of = self._get_sensor_power_for_appliance
+        self._appliance_controller.power_of = self._measured_power_for_appliance
+        self._appliance_controller.meter_paused = self._check_meter_stale
         self._draw_store: Store[dict[str, Any]] | None = None
         self._last_draw_save: float | None = None
         self._balancing_engine = BalancingEngine(
@@ -1189,51 +1192,60 @@ class PowerLoadBalancer:
 
     def _check_meter_stale(self) -> bool:
         """
-        Return True, and say so once, while the main meter has gone quiet.
+        Return True, and say so once, while the main meter cannot be trusted.
 
         A meter that stops updating but keeps its last number looks healthy
         to every other check here, and the balancer would keep shedding or
         restoring against a house it can no longer see. Home Assistant
         refreshes last_reported on every report, even an unchanged value, so
         silence longer than METER_STALE_SECONDS means the feed has stopped.
-        An unavailable meter is handled by the paths that already cover it.
+        A meter that is unknown or unavailable pauses balancing too: the
+        power monitor keeps its last number, which would otherwise drive
+        sheds and restores. Before the first valid reading (startup) the
+        pause is silent, so a restart does not announce one.
         """
         state = self.hass.states.get(self._main_power_sensor_entity_id)
-        stale_for: float | None = None
-        if state is not None and state.state not in ("unknown", "unavailable"):
+        problem: str | None = None
+        if state is None or state.state in ("unknown", "unavailable"):
+            problem = "has no reading" if state is None else f"is {state.state}"
+        else:
+            self._meter_seen = True
             age = wall_time() - state.last_reported_timestamp
             if age > METER_STALE_SECONDS:
-                stale_for = age
+                problem = f"has not reported for {round(age)} s"
 
-        if stale_for is None:
+        if problem is None:
             if self._meter_stale:
                 self._meter_stale = False
-                _LOGGER.warning(
-                    "Main power sensor %s is reporting again; balancing resumed",
-                    self._main_power_sensor_entity_id,
-                )
-                self._event_dispatcher.add_log_entry(
-                    f"Main power sensor {self._main_power_sensor_entity_id} "
-                    "is reporting again; balancing resumed",
-                    category=NOTIFY_PROBLEM,
-                )
+                if self._meter_stale_announced:
+                    self._meter_stale_announced = False
+                    _LOGGER.warning(
+                        "Main power sensor %s is reporting again; balancing resumed",
+                        self._main_power_sensor_entity_id,
+                    )
+                    self._event_dispatcher.add_log_entry(
+                        f"Main power sensor {self._main_power_sensor_entity_id} "
+                        "is reporting again; balancing resumed",
+                        category=NOTIFY_PROBLEM,
+                    )
             return False
 
         if not self._meter_stale:
             self._meter_stale = True
             self._reset_sustained_tracking()
+            self._refresh_pending_sensor()
+        if self._meter_seen and not self._meter_stale_announced:
+            self._meter_stale_announced = True
             _LOGGER.warning(
-                "Main power sensor %s has not reported for %s s; balancing "
-                "paused until it does",
+                "Main power sensor %s %s; balancing paused until it reports",
                 self._main_power_sensor_entity_id,
-                round(stale_for),
+                problem,
             )
             self._event_dispatcher.add_log_entry(
-                f"Main power sensor {self._main_power_sensor_entity_id} has not "
-                f"reported for {round(stale_for)} s; balancing paused",
+                f"Main power sensor {self._main_power_sensor_entity_id} "
+                f"{problem}; balancing paused",
                 category=NOTIFY_PROBLEM,
             )
-            self._refresh_pending_sensor()
         return True
 
     @callback
@@ -1888,7 +1900,7 @@ class PowerLoadBalancer:
     def _settling_power(self) -> float:
         """Return the draw still expected from restores not yet drawing."""
         return self._appliance_controller.settling_power(
-            self._get_sensor_power_for_appliance
+            self._measured_power_for_appliance
         )
 
     async def _restore_appliance(
@@ -1984,6 +1996,21 @@ class PowerLoadBalancer:
             if measured > 0:
                 return measured
         return self._appliance_controller.get_reference_power(appliance_entity_id)
+
+    def _measured_power_for_appliance(self, appliance_entity_id: str) -> float:
+        """
+        Return what the appliance's power sensor reads now, 0 without one.
+
+        Unlike _get_sensor_power_for_appliance this never falls back to the
+        nameplate or learned draw: a restore is settled only when its sensor
+        shows the draw, and the fallback made every restore look settled.
+        """
+        sensor_id = self._appliance_controller.get_sensor_for_appliance(
+            appliance_entity_id
+        )
+        if not sensor_id:
+            return 0.0
+        return self._power_monitor.get_sensor_power(sensor_id)
 
     def _restore_size(self, entity_id: str) -> float:
         """
