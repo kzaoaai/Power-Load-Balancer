@@ -46,7 +46,8 @@
       "budget_map_required": "Enter a budget for at least one state.",
       "source_entity_required": "Choose the entity the budget follows, or switch the budget to fixed.",
       "main_sensor_not_current": "When measuring current, the main sensor must measure current (A or mA).",
-      "main_sensor_not_power": "When measuring power, the main sensor must measure power (W or VA). Switch Measure in to Current to use a current sensor."
+      "main_sensor_not_power": "When measuring power, the main sensor must measure power (W or VA). Switch Measure in to Current to use a current sensor.",
+      "budget_too_large": "In amps the budget cannot be above 1000 A."
     }
   },
   "config_subentries": {
@@ -74,7 +75,7 @@
           "data_description": {
             "power_draw_mode": "How the balancer sizes this appliance when its sensor cannot say, for example while it is off. Learning uses what the sensor measured while the appliance ran; until it has enough readings the draw stays unknown.",
             "importance": "Lower is shed first and restored last; 10 is kept on longest.",
-            "rated_current": "The current on the appliance's label. Used as it is at any voltage, and covers a compressor's power factor, which watts miss.",
+            "rated_current": "The current on the appliance's label. Used as it is at any voltage, and covers a compressor's power factor, which watts miss. A restore reserves at least this much.",
             "load_type": "How its size turns into amps while it is off. Resistive: a heating element (heater, water heater, kettle), whose current falls when the voltage sags. Constant power: the same watts at any voltage (inverter AC, chargers).",
             "current_sensor": "While the appliance runs, this reading is its draw in amps. Without one: its watts divided by the appliance voltage."
           }
@@ -97,7 +98,7 @@
           "data_description": {
             "power_draw_mode": "How the balancer sizes this appliance when its sensor cannot say, for example while it is off. Learning uses what the sensor measured while the appliance ran; until it has enough readings the draw stays unknown.",
             "importance": "Lower is shed first and restored last; 10 is kept on longest.",
-            "rated_current": "The current on the appliance's label. Used as it is at any voltage, and covers a compressor's power factor, which watts miss.",
+            "rated_current": "The current on the appliance's label. Used as it is at any voltage, and covers a compressor's power factor, which watts miss. A restore reserves at least this much.",
             "load_type": "How its size turns into amps while it is off. Resistive: a heating element (heater, water heater, kettle), whose current falls when the voltage sags. Constant power: the same watts at any voltage (inverter AC, chargers).",
             "current_sensor": "While the appliance runs, this reading is its draw in amps. Without one: its watts divided by the appliance voltage."
           }
@@ -187,7 +188,8 @@
       "budget_map_required": "Enter a budget for at least one state.",
       "source_entity_required": "Choose the entity the budget follows, or switch the budget to fixed.",
       "main_sensor_not_current": "When measuring current, the main sensor must measure current (A or mA).",
-      "main_sensor_not_power": "When measuring power, the main sensor must measure power (W or VA). Switch Measure in to Current to use a current sensor."
+      "main_sensor_not_power": "When measuring power, the main sensor must measure power (W or VA). Switch Measure in to Current to use a current sensor.",
+      "budget_too_large": "In amps the budget cannot be above 1000 A."
     }
   },
   "entity": {

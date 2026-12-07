@@ -106,6 +106,21 @@ class PowerMonitor:
             watts, self._current_of(sensor_id)
         )
 
+    def refresh_readings(self, sensor_id: str | None = None) -> None:
+        """
+        Work the appliance readings out again from the watts last reported.
+
+        A reading in engine units depends on the voltage and on the
+        appliance's own current sensor, and either can move while its watts
+        stay put and send no report. Called when one of them does; for one
+        sensor, or for all of them.
+        """
+        for tracked, watts in self._sensor_watts.items():
+            if sensor_id is None or tracked == sensor_id:
+                self._current_sensor_power[tracked] = self._units.live(
+                    watts, self._current_of(tracked)
+                )
+
     def set_power_budget(self, power_budget: float) -> None:
         """Update the power budget at runtime."""
         self._power_budget = power_budget
@@ -311,6 +326,11 @@ class PowerMonitor:
         sensor_id = sensor_config.get(CONF_ENTITY_ID)
         if sensor_id:
             self._current_sensor_power[sensor_id] = power_to_add
+            if not self._sensor_watts.get(sensor_id):
+                # An estimate standing in for a sensor that has not shown the
+                # draw yet. Dropping the stale watts keeps a refresh from
+                # working the estimate out again as zero.
+                self._sensor_watts.pop(sensor_id, None)
             _LOGGER.debug(
                 "Added power %s W for %s to estimate",
                 power_to_add,
@@ -361,6 +381,19 @@ class PowerMonitor:
             Power in engine units, or 0.0 if not tracked.
 
         """
+        return self._current_sensor_power.get(sensor_id, 0.0)
+
+    def get_measured_power(self, sensor_id: str) -> float:
+        """
+        Return what the sensor itself last reported, in engine units.
+
+        Zero while only an estimate stands in for it: a turn-on notes the
+        appliance's size before its sensor has shown anything, and taking
+        that for a reading ended a restore's hold on its headroom while the
+        appliance was still idle.
+        """
+        if sensor_id not in self._sensor_watts:
+            return 0.0
         return self._current_sensor_power.get(sensor_id, 0.0)
 
     def get_sensor_watts(self, sensor_id: str) -> float:

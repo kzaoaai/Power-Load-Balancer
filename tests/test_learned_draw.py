@@ -133,7 +133,11 @@ async def test_a_shed_on_the_lower_level_is_restored_on_the_upper(
     hass.states.async_set(UPSTAIRS_POWER, str(LOW), {"unit_of_measurement": "W"})
     await hass.async_block_till_done()
 
-    assert balancer._restore_size(UPSTAIRS) >= HIGH
+    controller = balancer._appliance_controller
+    controller.set_expected_power_restoration(
+        UPSTAIRS, balancer._measured_power_for_appliance(UPSTAIRS)
+    )
+    assert controller.get_expected_power_restoration(UPSTAIRS) >= HIGH
 
 
 async def test_what_was_learned_survives_a_reload(hass, world, clock, setup_balancer):

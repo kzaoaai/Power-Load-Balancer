@@ -49,6 +49,8 @@ DEFAULT_FALLBACK_VOLTAGE = 230
 # a glitch) is ignored and the last good one kept.
 VOLTAGE_MIN_VALID = 100.0
 VOLTAGE_MAX_VALID = 300.0
+# The largest budget in amps the settings form and the budget number accept.
+AMPS_BUDGET_MAX = 1000
 # Per appliance, used only when measuring in amps. A resistive load (heating
 # element) draws less current when the voltage sags; a constant-power load
 # (inverter AC, charger) draws more. It decides how a size in watts becomes

@@ -95,6 +95,34 @@ async def test_a_released_tank_not_yet_heating_keeps_its_headroom(
     assert _releases(world) == [DOWNSTAIRS, UPSTAIRS], _releases(world)
 
 
+async def test_a_sized_tank_not_yet_heating_keeps_its_headroom(
+    hass, world, clock, setup_balancer, register_shed_platform
+):
+    """
+    A tank with a known size keeps its hold until its sensor shows the draw.
+
+    Its release comes back as a turn-on, which notes the tank's size as an
+    estimate of what it now draws. That estimate was then read as the
+    sensor's own reading, so the hold ended at the first look after the
+    spacing and the second tank was given the first one's headroom. A tank
+    with no size at all, as in the test above, estimated nothing and hid it.
+    """
+    rungs = ladder(upstairs_nameplate=TANK_VA)
+    rungs[1]["nominal_power_watt"] = TANK_VA
+    register_shed_platform(UPSTAIRS, DOWNSTAIRS)
+    await setup_balancer(power_sensors=rungs)
+    await hold(hass, 1000, 10, clock)
+    await _both_tanks_shed(hass, world, clock)
+
+    await hold(hass, 3000, 100, clock)
+    assert _releases(world) == [DOWNSTAIRS], (
+        f"took the estimate of the first tank for its reading: {_releases(world)}"
+    )
+
+    await hold(hass, 3000, 80, clock)
+    assert _releases(world) == [DOWNSTAIRS, UPSTAIRS], _releases(world)
+
+
 async def test_a_restored_tank_seen_drawing_ends_its_hold(
     hass, world, clock, setup_balancer, register_shed_platform
 ):
@@ -153,6 +181,35 @@ async def _timer_restore(hass, controller, expected: float) -> None:
         hass, dt_util.utcnow() + timedelta(seconds=121), fire_all=True
     )
     await hass.async_block_till_done()
+
+
+@pytest.mark.parametrize(
+    ("load", "restored"), [(4000.0, False), (3000.0, True)], ids=["busy", "quiet"]
+)
+async def test_the_cooldown_timer_waits_for_a_quiet_house_when_the_size_is_unknown(  # noqa: PLR0913, PLR0917
+    hass, world, clock, setup_balancer, load, restored
+):
+    """
+    With nothing to size it against, the timer waits as a meter reading does.
+
+    A reading brings an appliance of unknown draw back only below half the
+    effective budget. The timer brought it back into any headroom above the
+    margin, so the same appliance returned at 4000 of 6240 on one path and
+    not on the other.
+    """
+    entry = await setup_balancer(power_sensors=ladder(include_heater=True))
+    controller = balancer_of(hass, entry)._appliance_controller
+    controller.mark_appliance_balanced_off(HEATER, "test shed")
+    controller.schedule_auto_turn_on(HEATER, 0, lambda: load, lambda: ARM_LEVEL)
+    await hass.async_block_till_done()
+    async_fire_time_changed(
+        hass, dt_util.utcnow() + timedelta(seconds=121), fire_all=True
+    )
+    await hass.async_block_till_done()
+
+    log = hass.states.get(LOG_SENSOR).attributes["events"]
+    assert any(f"Turned on {HEATER}" in line for line in log) is restored, log
+    assert HEATER in controller.get_balanced_off_appliances() or restored
 
 
 async def test_the_cooldown_timer_respects_spacing_and_the_hold(

@@ -3,9 +3,12 @@
     "step": {
       "edit_main_sensor": {
         "data": {
+          "measure_unit": "Misura in",
+          "voltage_sensor": "Sensore di tensione degli apparecchi (facoltativo)",
+          "fallback_voltage": "Tensione di riserva",
           "main_power_sensor": "Sensore di potenza principale",
           "budget_mode": "Budget di potenza",
-          "power_budget_watt": "Budget di potenza (W o VA, stessa unità del sensore principale)",
+          "power_budget_watt": "Budget (W o VA come il contatore, o A quando si misura la corrente)",
           "cooldown_seconds": "Tempo di attesa (secondi)",
           "sustained_shedding_enabled": "Abilita la riduzione per carico prolungato",
           "sustained_threshold_percent": "Soglia di carico prolungato (% del budget)",
@@ -15,7 +18,11 @@
         "title": "Configurazione di Power Load Balancer",
         "data_description": {
           "budget_mode": "Fisso mantiene un solo budget. Variabile segue un'altra entità, ad esempio un sensore che indica la fonte che alimenta la casa, con un budget per ciascuno dei suoi stati; la scegli e li imposti nella pagina successiva.",
-          "power_budget_watt": "Con un budget variabile, è il budget all'avvio e mentre la sorgente riporta uno stato senza un budget proprio."
+          "power_budget_watt": "Con un budget variabile, è il budget all'avvio e mentre la sorgente riporta uno stato senza un budget proprio.",
+          "measure_unit": "La potenza (W o VA) è la scelta predefinita. La corrente (A) è adatta a un'alimentazione limitata da interruttori: il loro limite resta lo stesso per quanto cali la tensione di rete. Il cambio converte i budget a 230 V e mostra di nuovo questa pagina.",
+          "main_power_sensor": "Tutto ciò che l'alimentazione porta: un sensore di potenza (W o VA) quando si misura la potenza, un sensore di corrente (A) quando si misura la corrente.",
+          "voltage_sensor": "La tensione che arriva agli apparecchi, usata per trasformare i loro watt in ampere. In una casa alimentata da un inverter, la sua tensione di uscita. Le letture sotto 100 V o sopra 300 V vengono ignorate.",
+          "fallback_voltage": "Usata finché il sensore di tensione non dà una lettura valida, o in sua assenza. Predefinita: 230 V."
         }
       },
       "budget_states": {
@@ -35,9 +42,12 @@
     },
     "error": {
       "notify_service_required": "Scegli almeno un dispositivo da avvisare, oppure imposta quegli eventi su “Notifica in Home Assistant”.",
-      "valid_budget_required": "Inserisci un budget di potenza valido (un numero intero positivo).",
+      "valid_budget_required": "Inserisci un budget maggiore di zero.",
       "budget_map_required": "Inserisci un budget per almeno uno stato.",
-      "source_entity_required": "Scegli l'entità che il budget segue, oppure imposta il budget come fisso."
+      "source_entity_required": "Scegli l'entità che il budget segue, oppure imposta il budget come fisso.",
+      "main_sensor_not_current": "Quando si misura la corrente, il sensore principale deve misurare una corrente (A o mA).",
+      "main_sensor_not_power": "Quando si misura la potenza, il sensore principale deve misurare una potenza (W o VA). Per usare un sensore di corrente, imposta Misura in su Corrente.",
+      "budget_too_large": "In ampere il budget non può superare 1000 A."
     }
   },
   "config_subentries": {
@@ -57,11 +67,17 @@
             "appliance": "Elettrodomestico controllabile (Interruttore, Luce, Clima, Scaldacqua o Lettore Multimediale)",
             "device_cooldown": "Override tempo di raffreddamento dispositivo (secondi, lascia -1 per predefinito)",
             "power_draw_mode": "Assorbimento",
-            "nominal_power_watt": "Assorbimento fisso (W, usato quando l'assorbimento è fisso)"
+            "nominal_power_watt": "Assorbimento fisso (W, usato quando l'assorbimento è fisso)",
+            "rated_current": "Corrente nominale (A, usata quando l'assorbimento è da targa)",
+            "load_type": "Tipo di carico",
+            "current_sensor": "Sensore di corrente (facoltativo)"
           },
           "data_description": {
             "power_draw_mode": "Come il bilanciatore stima questo apparecchio quando il sensore non può dirlo, per esempio mentre è spento. L'apprendimento usa ciò che il sensore ha misurato mentre l'apparecchio funzionava; finché le letture non bastano l'assorbimento resta sconosciuto.",
-            "importance": "Il valore più basso viene spento per primo e riacceso per ultimo; 10 resta acceso più a lungo."
+            "importance": "Il valore più basso viene spento per primo e riacceso per ultimo; 10 resta acceso più a lungo.",
+            "rated_current": "La corrente indicata sulla targa dell'apparecchio. Usata così com'è a qualsiasi tensione, e comprende il fattore di potenza di un compressore, che i watt non colgono. Un ripristino riserva almeno questo valore.",
+            "load_type": "Come la sua taglia diventa ampere mentre è spento. Resistivo: un elemento riscaldante (stufa, scaldabagno, bollitore), la cui corrente cala quando la tensione scende. Potenza costante: gli stessi watt a qualsiasi tensione (climatizzatore inverter, caricatori).",
+            "current_sensor": "Mentre l'apparecchio funziona, questa lettura è il suo assorbimento in ampere. Senza: i suoi watt divisi per la tensione degli apparecchi."
           }
         },
         "reconfigure": {
@@ -74,11 +90,17 @@
             "appliance": "Dispositivo controllabile (Interruttore, Luce, Clima, Scaldacqua o Lettore Multimediale)",
             "device_cooldown": "Override tempo di raffreddamento dispositivo (secondi, lascia -1 per predefinito)",
             "power_draw_mode": "Assorbimento",
-            "nominal_power_watt": "Assorbimento fisso (W, usato quando l'assorbimento è fisso)"
+            "nominal_power_watt": "Assorbimento fisso (W, usato quando l'assorbimento è fisso)",
+            "rated_current": "Corrente nominale (A, usata quando l'assorbimento è da targa)",
+            "load_type": "Tipo di carico",
+            "current_sensor": "Sensore di corrente (facoltativo)"
           },
           "data_description": {
             "power_draw_mode": "Come il bilanciatore stima questo apparecchio quando il sensore non può dirlo, per esempio mentre è spento. L'apprendimento usa ciò che il sensore ha misurato mentre l'apparecchio funzionava; finché le letture non bastano l'assorbimento resta sconosciuto.",
-            "importance": "Il valore più basso viene spento per primo e riacceso per ultimo; 10 resta acceso più a lungo."
+            "importance": "Il valore più basso viene spento per primo e riacceso per ultimo; 10 resta acceso più a lungo.",
+            "rated_current": "La corrente indicata sulla targa dell'apparecchio. Usata così com'è a qualsiasi tensione, e comprende il fattore di potenza di un compressore, che i watt non colgono. Un ripristino riserva almeno questo valore.",
+            "load_type": "Come la sua taglia diventa ampere mentre è spento. Resistivo: un elemento riscaldante (stufa, scaldabagno, bollitore), la cui corrente cala quando la tensione scende. Potenza costante: gli stessi watt a qualsiasi tensione (climatizzatore inverter, caricatori).",
+            "current_sensor": "Mentre l'apparecchio funziona, questa lettura è il suo assorbimento in ampere. Senza: i suoi watt divisi per la tensione degli apparecchi."
           }
         }
       },
@@ -86,7 +108,8 @@
         "select_appliance_required": "Seleziona l'elettrodomestico controllabile per questo sensore.",
         "select_sensor_required": "Seleziona un sensore di potenza monitorato.",
         "fixed_power_required": "Inserisci l'assorbimento in watt, oppure scegli di apprenderlo.",
-        "appliance_already_configured": "Questo apparecchio è già bilanciato da un'altra voce."
+        "appliance_already_configured": "Questo apparecchio è già bilanciato da un'altra voce.",
+        "rated_current_required": "Inserisci la corrente nominale in ampere, oppure scegli un altro modo di stimare l'assorbimento."
       },
       "abort": {
         "reconfigure_successful": "Apparecchio aggiornato."
@@ -107,9 +130,12 @@
       },
       "edit_main_sensor": {
         "data": {
+          "measure_unit": "Misura in",
+          "voltage_sensor": "Sensore di tensione degli apparecchi (facoltativo)",
+          "fallback_voltage": "Tensione di riserva",
           "main_power_sensor": "Sensore di potenza principale",
           "budget_mode": "Budget di potenza",
-          "power_budget_watt": "Budget di potenza (W o VA, stessa unità del sensore principale)",
+          "power_budget_watt": "Budget (W o VA come il contatore, o A quando si misura la corrente)",
           "cooldown_seconds": "Tempo di attesa (secondi)",
           "sustained_shedding_enabled": "Abilita la riduzione per carico prolungato",
           "sustained_threshold_percent": "Soglia di carico prolungato (% del budget)",
@@ -119,7 +145,11 @@
         "title": "Modifica impostazioni sensore principale",
         "data_description": {
           "budget_mode": "Fisso mantiene un solo budget. Variabile segue un'altra entità, ad esempio un sensore che indica la fonte che alimenta la casa, con un budget per ciascuno dei suoi stati; la scegli e li imposti nella pagina successiva.",
-          "power_budget_watt": "Con un budget variabile, è il budget all'avvio e mentre la sorgente riporta uno stato senza un budget proprio."
+          "power_budget_watt": "Con un budget variabile, è il budget all'avvio e mentre la sorgente riporta uno stato senza un budget proprio.",
+          "measure_unit": "La potenza (W o VA) è la scelta predefinita. La corrente (A) è adatta a un'alimentazione limitata da interruttori: il loro limite resta lo stesso per quanto cali la tensione di rete. Il cambio converte i budget a 230 V e mostra di nuovo questa pagina.",
+          "main_power_sensor": "Tutto ciò che l'alimentazione porta: un sensore di potenza (W o VA) quando si misura la potenza, un sensore di corrente (A) quando si misura la corrente.",
+          "voltage_sensor": "La tensione che arriva agli apparecchi, usata per trasformare i loro watt in ampere. In una casa alimentata da un inverter, la sua tensione di uscita. Le letture sotto 100 V o sopra 300 V vengono ignorate.",
+          "fallback_voltage": "Usata finché il sensore di tensione non dà una lettura valida, o in sua assenza. Predefinita: 230 V."
         }
       },
       "edit_notifications": {
@@ -154,9 +184,12 @@
     },
     "error": {
       "notify_service_required": "Scegli almeno un dispositivo da avvisare, oppure imposta quegli eventi su “Notifica in Home Assistant”.",
-      "valid_budget_required": "Inserisci un budget di potenza valido (un numero intero positivo).",
+      "valid_budget_required": "Inserisci un budget maggiore di zero.",
       "budget_map_required": "Inserisci un budget per almeno uno stato.",
-      "source_entity_required": "Scegli l'entità che il budget segue, oppure imposta il budget come fisso."
+      "source_entity_required": "Scegli l'entità che il budget segue, oppure imposta il budget come fisso.",
+      "main_sensor_not_current": "Quando si misura la corrente, il sensore principale deve misurare una corrente (A o mA).",
+      "main_sensor_not_power": "Quando si misura la potenza, il sensore principale deve misurare una potenza (W o VA). Per usare un sensore di corrente, imposta Misura in su Corrente.",
+      "budget_too_large": "In ampere il budget non può superare 1000 A."
     }
   },
   "entity": {
@@ -213,13 +246,26 @@
     "power_draw_mode": {
       "options": {
         "learn": "Apprendilo dal sensore di potenza",
-        "fixed": "Usa un valore fisso"
+        "fixed": "Usa un valore fisso",
+        "rated": "Corrente nominale dalla targa (A)"
       }
     },
     "budget_mode": {
       "options": {
         "fixed": "Fisso",
         "source": "Variabile: segue un'altra entità"
+      }
+    },
+    "measure_unit": {
+      "options": {
+        "power": "Potenza (W o VA)",
+        "current": "Corrente (A)"
+      }
+    },
+    "load_type": {
+      "options": {
+        "resistive": "Resistivo: un elemento riscaldante",
+        "constant_power": "Potenza costante: stessi watt a qualsiasi tensione"
       }
     }
   },

@@ -9,7 +9,13 @@ from homeassistant.components.number import NumberEntity, NumberMode
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.device_registry import DeviceInfo
 
-from .const import CONF_POWER_BUDGET_WATT, DEVICE_MANUFACTURER, DEVICE_MODEL, DOMAIN
+from .const import (
+    AMPS_BUDGET_MAX,
+    CONF_POWER_BUDGET_WATT,
+    DEVICE_MANUFACTURER,
+    DEVICE_MODEL,
+    DOMAIN,
+)
 
 if TYPE_CHECKING:
     from homeassistant.config_entries import ConfigEntry
@@ -51,10 +57,10 @@ class PowerBudgetNumber(NumberEntity):
         self._config_entry = config_entry
         self._attr_unique_id = f"{self._balancer.entry.entry_id}_power_budget"
         if balancer.units.current_mode:
-            # Breaker-sized budgets: tenths of an amp, up to 200 A.
+            # Tenths of an amp, up to what the settings form accepts.
             self._attr_native_unit_of_measurement = "A"
             self._attr_native_min_value = 0.1
-            self._attr_native_max_value = 200
+            self._attr_native_max_value = AMPS_BUDGET_MAX
             self._attr_native_step = 0.1
 
     async def async_added_to_hass(self) -> None:

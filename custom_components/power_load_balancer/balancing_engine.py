@@ -336,10 +336,10 @@ class BalancingEngine:
 
             _LOGGER.info(
                 "Turning off %s (importance %s) to balance power. "
-                "Expected power reduction: %s W",
+                "Expected power reduction: %s",
                 appliance_entity_id,
                 sensor_config.get(CONF_IMPORTANCE),
-                expected_power_reduction,
+                self.fmt(expected_power_reduction),
             )
 
             optimistic_reduction = 0.0

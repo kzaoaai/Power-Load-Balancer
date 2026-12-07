@@ -238,3 +238,23 @@ async def test_a_budget_already_stored_leaves_no_reload_skip_behind(
     switch = _entity_of(hass, entry, DOWNSTAIRS, "switch", "appliance_balancing")
     await _set_balancing(hass, switch, on=False)
     assert reloads == [entry.entry_id], "the write was swallowed by a stale skip"
+
+
+def _keys(strings: dict, prefix: str = "") -> set[str]:
+    """Return every translation key in a file, as dotted paths."""
+    found: set[str] = set()
+    for key, value in strings.items():
+        if isinstance(value, dict):
+            found |= _keys(value, f"{prefix}{key}.")
+        else:
+            found.add(f"{prefix}{key}")
+    return found
+
+
+def test_every_language_has_every_string() -> None:
+    """A key missing from a language shows that text in English instead."""
+    english = _keys(json.loads((TRANSLATIONS / "en.json").read_text()))
+    for path in sorted(TRANSLATIONS.glob("*.json")):
+        other = _keys(json.loads(path.read_text()))
+        assert english - other == set(), f"{path.name} lacks strings"
+        assert other - english == set(), f"{path.name} has strings English lacks"

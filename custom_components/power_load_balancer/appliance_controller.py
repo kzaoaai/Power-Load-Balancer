@@ -41,6 +41,7 @@ from .const import (
     RESTORE_SETTLE_SECONDS,
     RESTORE_SETTLED_FRACTION,
     RESTORE_SPACING_SECONDS,
+    RESTORE_UNKNOWN_SIZE_FRACTION,
     SHED_AWARE_PLATFORMS,
     SHED_STORE_SAVE_DELAY_SECONDS,
     appliance_control_issue_id,
@@ -408,27 +409,38 @@ class ApplianceController:
         self, entity_id: str, expected_power: float
     ) -> None:
         """
-        Set the expected power consumption when an appliance is restored.
+        Keep what an appliance drew when it was shed, to size its restore.
 
-        Args:
-            entity_id: Entity ID of the appliance.
-            expected_power: Expected power consumption in watts.
-
+        Given in engine units at the voltage now and kept as the size it is
+        at the nominal voltage: the voltage can move while the appliance is
+        off, and a tank shed in a sag draws more once the voltage is back.
         """
-        self._expected_power_restoration[entity_id] = expected_power
+        self._expected_power_restoration[entity_id] = self.units.nominal(
+            max(float(expected_power), 0.0), self.get_load_type(entity_id)
+        )
 
-    def get_expected_power_restoration(self, entity_id: str) -> float:
+    def get_expected_power_restoration(
+        self, entity_id: str, *, at_nominal: bool = False
+    ) -> float:
         """
-        Get the expected power consumption when an appliance is restored.
+        Return what restoring an appliance is expected to cost, 0 if unknown.
 
-        Args:
-            entity_id: Entity ID of the appliance.
-
-        Returns:
-            Expected power consumption in watts, or 0.0 if not set.
-
+        What it drew when it was shed, at the voltage now. A learned draw
+        counts when it is higher (a tank shed on its lower level steps up
+        later), and so does a rated current (watts miss a compressor's power
+        factor, and an AC shed while only its fan ran restarts its
+        compressor). A fixed draw only stands in when nothing was measured.
+        With at_nominal the figure is the one at the nominal voltage, which
+        stays put while the appliance waits.
         """
-        return self._expected_power_restoration.get(entity_id, 0.0)
+        kept = self._expected_power_restoration.get(entity_id, 0.0)
+        drew = kept
+        if kept > 0 and not at_nominal:
+            drew = self.units.reference(kept, self.get_load_type(entity_id))
+        reference = self.get_reference_power(entity_id, at_nominal=at_nominal)
+        if drew > 0 and self.get_power_draw_mode(entity_id) == POWER_DRAW_FIXED:
+            return drew
+        return max(drew, reference)
 
     def _is_climate_entity(self, entity_id: str) -> bool:
         """
@@ -595,13 +607,14 @@ class ApplianceController:
         except (TypeError, ValueError):
             return 0.0
 
-    def get_reference_power(self, entity_id: str) -> float:
+    def get_reference_power(self, entity_id: str, *, at_nominal: bool = False) -> float:
         """
         Return what an appliance draws when its sensor cannot say, or 0.
 
         The fixed value in fixed mode, the learned one in learn mode, the
-        rated current in rated mode, in engine units at the voltage now. Zero
-        means unknown, never that the appliance is free.
+        rated current in rated mode, in engine units at the voltage now, or
+        at the nominal voltage with at_nominal. Zero means unknown, never
+        that the appliance is free.
         """
         mode = self.get_power_draw_mode(entity_id)
         if mode == POWER_DRAW_RATED:
@@ -611,6 +624,8 @@ class ApplianceController:
             if mode == POWER_DRAW_FIXED
             else self.learner.learned(entity_id)
         )
+        if at_nominal:
+            return float(watts)
         return self.units.reference(watts, self.get_load_type(entity_id))
 
     def _get_entity_platform(self, entity_id: str) -> str | None:
@@ -1030,7 +1045,8 @@ class ApplianceController:
 
         Args:
             entity_id: Entity ID of the appliance.
-            expected_power: Expected power consumption in watts.
+            expected_power: What its sensor showed it drawing when it was
+                shed, in engine units; 0 when it showed nothing.
             get_total_power_callback: Callback to get current total power.
             get_power_budget_callback: Callback returning the effective budget
                 in watts, read at restore time so budget changes made during
@@ -1058,7 +1074,7 @@ class ApplianceController:
                     existing_task.cancel()
                 self._scheduled_auto_turn_ons.pop(entity_id)
 
-            self._expected_power_restoration[entity_id] = expected_power
+            self.set_expected_power_restoration(entity_id, expected_power)
             self._schedule_save()
 
             async def auto_turn_on_task(
@@ -1105,8 +1121,8 @@ class ApplianceController:
                         - self.settling_power(self.power_of)
                     )
 
-                    expected_power_value = self._expected_power_restoration.get(
-                        entity_to_restore, 0.0
+                    expected_power_value = self.get_expected_power_restoration(
+                        entity_to_restore
                     )
 
                     logger.debug(
@@ -1117,8 +1133,11 @@ class ApplianceController:
                         expected_power=expected_power_value,
                     )
 
-                    margin = get_power_budget_callback() * RESTORE_MARGIN_FRACTION
-                    if available_budget - margin < expected_power_value:
+                    if not self._restore_fits(
+                        expected_power_value,
+                        available_budget,
+                        get_power_budget_callback(),
+                    ):
                         logger.debug(
                             "Cannot auto turn-on: Insufficient power headroom",
                             entity_id=entity_to_restore,
@@ -1172,6 +1191,20 @@ class ApplianceController:
 
         except Exception:
             logger.exception("Failed to schedule auto turn-on", entity_id=entity_id)
+
+    @staticmethod
+    def _restore_fits(expected_power: float, available: float, budget: float) -> bool:
+        """
+        Return whether the cooldown timer may restore into this headroom.
+
+        The rule a restore chosen on a meter reading follows: the expected
+        draw plus the margin must fit, and an appliance of unknown draw waits
+        for a house quiet enough that almost anything fits. The timer used to
+        bring one of unknown draw back into any headroom above the margin.
+        """
+        if expected_power <= 0:
+            return budget - available < budget * RESTORE_UNKNOWN_SIZE_FRACTION
+        return available - budget * RESTORE_MARGIN_FRACTION >= expected_power
 
     async def _turn_on_from_timer(
         self, entity_id: str, expected_power: float, reason: str

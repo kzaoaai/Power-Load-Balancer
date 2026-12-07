@@ -112,13 +112,16 @@ class UnitModel:
         gets, which is its current whatever kind of load it is. A current
         sensor can lag its power sensor: a shed AC's cloud reading held its
         last amps for two minutes after its watts read 0, which would make the
-        shed look as if it had failed.
+        shed look as if it had failed. It lags a start the same way, so its
+        reading never counts for less than the watts do: apparent power is
+        not below active power, and a running appliance read as 0 A.
         """
         if not self.current_mode:
             return watts
+        from_watts = watts * NOMINAL_VOLTAGE / self.voltage
         if amps is not None and watts >= LEARN_RUNNING_FLOOR_WATT:
-            return amps * NOMINAL_VOLTAGE
-        return watts * NOMINAL_VOLTAGE / self.voltage
+            return max(amps * NOMINAL_VOLTAGE, from_watts)
+        return from_watts
 
     def reference(self, watts: float, load_type: str) -> float:
         """
@@ -134,6 +137,20 @@ class UnitModel:
             return watts * NOMINAL_VOLTAGE / self.voltage
         return watts * self.voltage / NOMINAL_VOLTAGE
 
+    def nominal(self, engine: float, load_type: str) -> float:
+        """
+        Return a draw seen now as the size it is at NOMINAL_VOLTAGE.
+
+        The reverse of reference: what is kept of a shed appliance's draw, so
+        that the voltage it returns to, not the one it was shed at, decides
+        what restoring it costs.
+        """
+        if not self.current_mode:
+            return engine
+        if load_type == LOAD_CONSTANT_POWER:
+            return engine * self.voltage / NOMINAL_VOLTAGE
+        return engine * NOMINAL_VOLTAGE / self.voltage
+
     @staticmethod
     def rated(amps: float) -> float:
         """Return a rated current in engine units (amps x nominal voltage)."""
@@ -145,9 +162,13 @@ class UnitModel:
 
         In current mode a resistive load's reading is scaled to what it would
         draw at NOMINAL_VOLTAGE, so a sag does not shrink what is learned.
-        A constant-power load draws the same watts at any voltage.
+        A constant-power load draws the same watts at any voltage. A reading
+        below the learner's running floor is left as it is: scaled up, a
+        standby draw taken in a sag would pass for a running one.
         """
         if not self.current_mode or load_type == LOAD_CONSTANT_POWER:
+            return watts
+        if watts < LEARN_RUNNING_FLOOR_WATT:
             return watts
         ratio = NOMINAL_VOLTAGE / self.voltage
         return watts * ratio * ratio

@@ -255,6 +255,31 @@ async def test_an_unknown_meter_pauses_balancing_until_it_reports(
     assert any("reporting again" in line for line in log), log
 
 
+async def test_a_turn_on_is_not_vetoed_while_the_meter_is_blind(
+    hass, world, clock, setup_balancer
+):
+    """
+    A person's turn-on is not judged against the number a blind meter left.
+
+    The veto sheds an appliance switched on into a load it does not fit. With
+    the meter unknown the load is whatever it last said, so a house that has
+    since gone quiet still looked full and the appliance was switched off
+    again, and held off.
+    """
+    entry = await setup_balancer(power_sensors=ladder(upstairs_nameplate=TANK_VA))
+    await hold(hass, ARM_LEVEL - 500, 20, clock)
+    hass.states.async_set(MAIN_SENSOR, "unknown")
+    await hass.async_block_till_done()
+    world.clear()
+
+    hass.states.async_set(UPSTAIRS, "electric", {"operation_list": ["electric", "off"]})
+    await hass.async_block_till_done()
+
+    assert world.of(UPSTAIRS) == [], "vetoed on the reading left by an unknown meter"
+    controller = balancer_of(hass, entry)._appliance_controller
+    assert UPSTAIRS not in controller.get_balanced_off_appliances()
+
+
 async def test_a_meter_unknown_from_startup_pauses_silently(
     hass, world, setup_balancer, register_shed_platform
 ):

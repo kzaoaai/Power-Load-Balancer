@@ -10,6 +10,8 @@ how a Repairs list stops being read at all.
 
 from __future__ import annotations
 
+import json
+
 import pytest
 from homeassistant.config_entries import ConfigEntryDisabler
 from homeassistant.helpers import entity_registry as er
@@ -20,9 +22,14 @@ from custom_components.power_load_balancer.const import (
     DOMAIN,
     UNAVAILABLE_DEBOUNCE_SECONDS,
 )
+from custom_components.power_load_balancer.diagnostics import (
+    async_get_config_entry_diagnostics,
+)
 from tests.conftest import (
     DOWNSTAIRS_POWER,
+    MAIN_SENSOR,
     UPSTAIRS_POWER,
+    balancer_of,
     feed,
     ladder,
 )
@@ -453,3 +460,65 @@ async def test_a_deletion_under_a_live_integration_is_a_misconfiguration(
     await _settle(hass, clock, UNAVAILABLE_DEBOUNCE_SECONDS + 60)
 
     assert _not_registered_issues(hass)
+
+
+# --- the sensors balancing reads beside the meters --------------------------
+
+VOLTAGE = "sensor.inverter_output_voltage"
+TANK_CURRENT = "sensor.upstairs_tank_current"
+SUPPLY = "sensor.supply_in_use"
+
+
+async def _amps_entry(hass, setup_balancer):
+    """Set up an entry in amps with a voltage, a current and a supply sensor."""
+    hass.states.async_set(MAIN_SENSOR, "13", {"unit_of_measurement": "A"})
+    hass.states.async_set(VOLTAGE, "228", {"unit_of_measurement": "V"})
+    hass.states.async_set(TANK_CURRENT, "0", {"unit_of_measurement": "A"})
+    hass.states.async_set(SUPPLY, "Utility")
+    tank = {**ladder()[0], "current_sensor": TANK_CURRENT}
+    return await setup_balancer(
+        measure_unit="current",
+        power_budget_watt=34.8,
+        voltage_sensor=VOLTAGE,
+        budget_source_entity=SUPPLY,
+        budget_source_map={"Utility": 34.8},
+        power_sensors=[tank, *ladder()[1:]],
+    )
+
+
+@pytest.mark.parametrize("entity_id", [VOLTAGE, TANK_CURRENT, SUPPLY])
+async def test_a_dead_voltage_current_or_supply_sensor_is_reported(
+    hass, world, clock, setup_balancer, entity_id
+):
+    """
+    Balancing reads these too, and none of them fails loudly on its own.
+
+    A dead voltage sensor leaves the last voltage in force, a dead current
+    sensor falls back to watts, and a dead supply sensor leaves the budget of
+    the supply it last named. Each keeps balancing on a figure nobody is
+    checking any more.
+    """
+    entry = await _amps_entry(hass, setup_balancer)
+    balancer = balancer_of(hass, entry)
+    balancer._evaluate_entity_health()
+    assert not _issues(hass)
+
+    hass.states.async_set(entity_id, "unavailable")
+    balancer._evaluate_entity_health()
+    await clock.advance(UNAVAILABLE_DEBOUNCE_SECONDS + 60)
+    balancer._evaluate_entity_health()
+    raised = _unavailable_issues(hass)
+    assert len(raised) == 1, raised
+    assert entity_id.replace(".", "_") in next(iter(raised))
+
+    hass.states.async_set(entity_id, "230", {"unit_of_measurement": "V"})
+    balancer._evaluate_entity_health()
+    assert not _unavailable_issues(hass), "the notice outlived the outage"
+
+
+async def test_diagnostics_do_not_name_the_other_sensors(hass, world, setup_balancer):
+    """A diagnostics download is posted in issues; entity ids name the house."""
+    entry = await _amps_entry(hass, setup_balancer)
+    text = json.dumps(await async_get_config_entry_diagnostics(hass, entry))
+    for entity_id in (VOLTAGE, TANK_CURRENT, SUPPLY):
+        assert entity_id not in text, entity_id

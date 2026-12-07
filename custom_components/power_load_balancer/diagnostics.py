@@ -7,7 +7,15 @@ from typing import TYPE_CHECKING, Any
 from homeassistant.components.diagnostics import async_redact_data
 from homeassistant.const import CONF_ENTITY_ID
 
-from .const import CONF_APPLIANCE, CONF_MAIN_POWER_SENSOR, CONF_POWER_SENSORS, DOMAIN
+from .const import (
+    CONF_APPLIANCE,
+    CONF_BUDGET_SOURCE_ENTITY,
+    CONF_CURRENT_SENSOR,
+    CONF_MAIN_POWER_SENSOR,
+    CONF_POWER_SENSORS,
+    CONF_VOLTAGE_SENSOR,
+    DOMAIN,
+)
 from .power_balancer import PowerLoadBalancer
 
 if TYPE_CHECKING:
@@ -16,9 +24,12 @@ if TYPE_CHECKING:
 
 TO_REDACT = {
     CONF_APPLIANCE,
+    CONF_BUDGET_SOURCE_ENTITY,
+    CONF_CURRENT_SENSOR,
     CONF_ENTITY_ID,
     CONF_MAIN_POWER_SENSOR,
     CONF_POWER_SENSORS,
+    CONF_VOLTAGE_SENSOR,
     "context_id",
     "entity",
     "entry_id",

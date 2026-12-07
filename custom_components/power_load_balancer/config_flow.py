@@ -46,6 +46,7 @@ from homeassistant.util import dt as dt_util
 
 from .balancing_engine import importance_of, shed_order
 from .const import (
+    AMPS_BUDGET_MAX,
     BUDGET_MODE_FIXED,
     BUDGET_MODE_SOURCE,
     BUDGET_MODES,
@@ -314,12 +315,18 @@ def _current_sensor_selector() -> EntitySelector:
     return EntitySelector(EntitySelectorConfig(domain="sensor", device_class="current"))
 
 
-def _amps_budget_selector() -> NumberSelector:
-    """Return a budget field in amps, to a tenth."""
+def _amps_budget_selector(*, capped: bool = True) -> NumberSelector:
+    """
+    Return a budget field in amps, to a tenth.
+
+    Uncapped on the main settings form: watts typed there while switching
+    back to power must reach the switch, and the ceiling is checked when the
+    budget is stored as amps.
+    """
     return NumberSelector(
         NumberSelectorConfig(
             min=0.1,
-            max=1000,
+            **({"max": AMPS_BUDGET_MAX} if capped else {}),
             step=0.1,
             mode=NumberSelectorMode.BOX,
             unit_of_measurement="A",
@@ -329,7 +336,7 @@ def _amps_budget_selector() -> NumberSelector:
 
 def _budget_in_unit(value: float, *, current_mode: bool) -> float:
     """Return a budget as stored: tenths of an amp, or whole watts."""
-    return round(float(value), 1) if current_mode else int(value)
+    return round(float(value), 1) if current_mode else round(float(value))
 
 
 def _convert_budget(value: float, *, to_current: bool) -> float:
@@ -791,7 +798,11 @@ def _main_sensor_schema(config_data: dict[str, Any]) -> vol.Schema:
             vol.Required(
                 CONF_POWER_BUDGET_WATT,
                 **({"default": budget} if budget is not None else {}),
-            ): _amps_budget_selector() if current_mode else int,
+            ): (
+                _amps_budget_selector(capped=False)
+                if current_mode
+                else vol.Coerce(float)
+            ),
             vol.Required(
                 CONF_COOLDOWN_SECONDS,
                 default=config_data.get(
@@ -808,20 +819,34 @@ def _switch_unit(config_data: dict[str, Any], user_input: dict[str, Any]) -> str
     """
     Change what the entry measures in, converting its budgets at 230 V.
 
-    The budget typed on the same form was entered in the old unit, so it is
-    converted too. Returns a note naming the conversion; the form comes back
-    in the new unit so the budgets can be checked before they are kept.
+    The stored budget is converted. One typed on the same form is taken in
+    the new unit: the form that picks Current asks for amps, and a new entry
+    has nothing stored to convert (38 typed there became 0.2 A). Typed amps
+    above what the amps field accepts can only be watts and are converted.
+    The rest of the form is kept as on any submit. Returns a note saying
+    what was done with the budget, never empty; the form comes back in the
+    new unit so the values can be checked before they are kept.
     """
     to_current = user_input[CONF_MEASURE_UNIT] == MEASURE_CURRENT
     old_unit, new_unit = ("W", "A") if to_current else ("A", "W")
     typed = user_input.get(CONF_POWER_BUDGET_WATT)
-    before = typed if isinstance(typed, int | float) and typed > 0 else None
-    if before is None:
-        before = config_data.get(CONF_POWER_BUDGET_WATT)
+    stored = config_data.get(CONF_POWER_BUDGET_WATT)
+    if not (isinstance(stored, int | float) and stored > 0):
+        stored = None
+    if not (isinstance(typed, int | float) and typed > 0):
+        typed = None
+    as_typed = typed is not None and (stored is None or float(typed) != float(stored))
+    if as_typed and to_current and typed > AMPS_BUDGET_MAX:
+        as_typed = False
     config_data[CONF_MEASURE_UNIT] = user_input[CONF_MEASURE_UNIT]
     config_data[CONF_MAIN_POWER_SENSOR] = user_input[CONF_MAIN_POWER_SENSOR]
-    note = ""
-    if isinstance(before, int | float) and before > 0:
+    note = f"Enter the budget in {new_unit}. "
+    before = typed if typed is not None else stored
+    if as_typed:
+        kept = _budget_in_unit(typed, current_mode=to_current)
+        config_data[CONF_POWER_BUDGET_WATT] = kept
+        note = f"The budget is taken as typed: {kept:g} {new_unit}. "
+    elif before is not None:
         after = _convert_budget(before, to_current=to_current)
         config_data[CONF_POWER_BUDGET_WATT] = after
         note = f"{before:g} {old_unit} became {after:g} {new_unit}. "
@@ -833,7 +858,23 @@ def _switch_unit(config_data: dict[str, Any], user_input: dict[str, Any]) -> str
             if isinstance(value, int | float) and value > 0
         }
         note += "The budget per supply was converted the same way. "
+    _store_other_main_settings(config_data, user_input)
     return note
+
+
+def _store_other_main_settings(
+    config_data: dict[str, Any], user_input: dict[str, Any]
+) -> None:
+    """Store the cooldown, the sustained-load settings and the budget mode."""
+    cooldown = user_input.get(CONF_COOLDOWN_SECONDS)
+    config_data[CONF_COOLDOWN_SECONDS] = (
+        int(cooldown)
+        if isinstance(cooldown, (int, float))
+        else DEFAULT_COOLDOWN_SECONDS
+    )
+    _store_sustained_options(config_data, user_input)
+    if user_input.get(CONF_BUDGET_MODE, BUDGET_MODE_FIXED) != BUDGET_MODE_SOURCE:
+        config_data.pop(CONF_BUDGET_SOURCE_ENTITY, None)
 
 
 def _main_sensor_unit_error(
@@ -861,9 +902,9 @@ def _store_main_sensor_input(
 
     Choosing a fixed budget forgets the source entity but keeps its per-state
     budgets, so switching back offers them again. A variable budget picks its
-    source on the per-state page that follows. Switching the unit stores only
-    the unit, the meter and the converted budgets, and returns a note: the
-    form is shown again in the new unit.
+    source on the per-state page that follows. Switching the unit stores the
+    form with its budgets in the new unit, without checking the meter yet,
+    and returns a note: the form is shown again in the new unit.
     """
     errors: dict[str, str] = {}
     unit = user_input.get(CONF_MEASURE_UNIT) or (
@@ -873,14 +914,14 @@ def _store_main_sensor_input(
         return {}, _switch_unit(config_data, {**user_input, CONF_MEASURE_UNIT: unit})
     current_mode = unit == MEASURE_CURRENT
     power_budget = user_input.get(CONF_POWER_BUDGET_WATT)
-    valid = (
-        isinstance(power_budget, int | float)
-        if current_mode
-        else isinstance(power_budget, int)
-    )
-    if not valid or power_budget <= 0:
+    if (
+        not isinstance(power_budget, int | float)
+        or _budget_in_unit(power_budget, current_mode=current_mode) <= 0
+    ):
         errors[CONF_POWER_BUDGET_WATT] = "valid_budget_required"
         return errors, ""
+    if current_mode and power_budget > AMPS_BUDGET_MAX:
+        return {CONF_POWER_BUDGET_WATT: "budget_too_large"}, ""
     unit_error = _main_sensor_unit_error(
         hass, user_input[CONF_MAIN_POWER_SENSOR], current_mode=current_mode
     )
@@ -900,15 +941,7 @@ def _store_main_sensor_input(
         fallback = user_input.get(CONF_FALLBACK_VOLTAGE)
         if isinstance(fallback, int | float):
             config_data[CONF_FALLBACK_VOLTAGE] = int(fallback)
-    cooldown = user_input.get(CONF_COOLDOWN_SECONDS)
-    config_data[CONF_COOLDOWN_SECONDS] = (
-        int(cooldown)
-        if isinstance(cooldown, (int, float))
-        else DEFAULT_COOLDOWN_SECONDS
-    )
-    _store_sustained_options(config_data, user_input)
-    if user_input.get(CONF_BUDGET_MODE, BUDGET_MODE_FIXED) != BUDGET_MODE_SOURCE:
-        config_data.pop(CONF_BUDGET_SOURCE_ENTITY, None)
+    _store_other_main_settings(config_data, user_input)
     return {}, ""
 
 

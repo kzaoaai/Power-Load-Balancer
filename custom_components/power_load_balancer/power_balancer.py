@@ -42,6 +42,7 @@ from .const import (
     CONF_BUDGET_SOURCE_ENTITY,
     CONF_BUDGET_SOURCE_MAP,
     CONF_COOLDOWN_SECONDS,
+    CONF_CURRENT_SENSOR,
     CONF_FALLBACK_VOLTAGE,
     CONF_MAIN_POWER_SENSOR,
     CONF_MEASURE_UNIT,
@@ -71,7 +72,6 @@ from .const import (
     NON_BINARY_ACTIVE_STATE_DOMAINS,
     NOTIFY_BUDGET,
     NOTIFY_PROBLEM,
-    POWER_DRAW_LEARN,
     POWER_TICK_SWEEP_SECONDS,
     RESTORE_MARGIN_FRACTION,
     RESTORE_UNKNOWN_SIZE_FRACTION,
@@ -124,7 +124,7 @@ class PowerLoadBalancer:
     _device_id: str | None
     _main_power_sensor_entity_id: str
     _monitored_sensors: list[dict[str, Any]]
-    _power_budget: int
+    _power_budget: float
     _main_power_sensor_unsub: Callable[[], None] | None
     _monitored_sensors_unsub: Callable[[], None] | None
     _appliance_unsub: Callable[[], None] | None
@@ -198,6 +198,7 @@ class PowerLoadBalancer:
             else None
         )
         self._voltage_unsub: Callable[[], None] | None = None
+        self._current_sensors_unsub: Callable[[], None] | None = None
         self._power_budget = self._units.budget(config_data[CONF_POWER_BUDGET_WATT])
         self._global_cooldown_seconds = config_data.get(
             CONF_COOLDOWN_SECONDS, DEFAULT_COOLDOWN_SECONDS
@@ -438,10 +439,17 @@ class PowerLoadBalancer:
             # Taken before the meter is first acted on, so the first decision
             # already uses the voltage the appliances get.
             current = self.hass.states.get(self._voltage_sensor)
-            if current is not None:
-                self._units.update_voltage(current.state)
+            if current is not None and self._units.update_voltage(current.state):
+                # The readings taken at setup were counted at the fallback.
+                self._power_monitor.refresh_readings()
             self._voltage_unsub = async_track_state_change_event(
                 self.hass, self._voltage_sensor, self._handle_voltage_change
+            )
+
+        current_sensors = self._current_sensor_map()
+        if current_sensors:
+            self._current_sensors_unsub = async_track_state_change_event(
+                self.hass, list(current_sensors), self._handle_current_sensor_change
             )
 
         if self._budget_source_entity and self._budget_source_map:
@@ -467,8 +475,33 @@ class PowerLoadBalancer:
         voltage.
         """
         new_state = event.data.get("new_state")
-        if new_state is not None:
-            self._units.update_voltage(new_state.state)
+        if new_state is not None and self._units.update_voltage(new_state.state):
+            self._power_monitor.refresh_readings()
+
+    def _current_sensor_map(self) -> dict[str, str]:
+        """Return each appliance current sensor with its power sensor."""
+        if not self._units.current_mode:
+            return {}
+        return {
+            str(sensor[CONF_CURRENT_SENSOR]): str(sensor[CONF_ENTITY_ID])
+            for sensor in self._monitored_sensors
+            if sensor.get(CONF_CURRENT_SENSOR) and sensor.get(CONF_ENTITY_ID)
+        }
+
+    @callback
+    def _handle_current_sensor_change(self, event: Any) -> None:
+        """
+        Take an appliance's current reading when it moves on its own.
+
+        A cloud current sensor can report minutes after the power sensor it
+        belongs to, which then has nothing new to say. Without this the
+        appliance kept the draw worked out when its watts last changed.
+        """
+        power_sensor = self._current_sensor_map().get(event.data.get("entity_id"))
+        if power_sensor is None:
+            return
+        self._power_monitor.refresh_readings(power_sensor)
+        self.async_check_and_balance()
 
     @callback
     def _handle_budget_source_change(self, event: Any) -> None:
@@ -560,6 +593,17 @@ class PowerLoadBalancer:
             (sensor_config[CONF_APPLIANCE], "appliance")
             for sensor_config in self._monitored_sensors
         )
+        # None of these fails loudly when it dies: the last voltage stays in
+        # force, a current reading falls back to watts, and the budget stays
+        # that of the supply last named.
+        if self._voltage_sensor:
+            tracked.append((self._voltage_sensor, "voltage_sensor"))
+        tracked.extend(
+            (current_sensor, "current_sensor")
+            for current_sensor in self._current_sensor_map()
+        )
+        if self._budget_source_entity:
+            tracked.append((self._budget_source_entity, "budget_source"))
         return tracked
 
     @callback
@@ -865,12 +909,15 @@ class PowerLoadBalancer:
                 self._appliance_unsub()
                 self._appliance_unsub = None
 
-            if self._budget_source_unsub:
-                self._budget_source_unsub()
-                self._budget_source_unsub = None
-            if self._voltage_unsub:
-                self._voltage_unsub()
-                self._voltage_unsub = None
+            for listener in (
+                "_budget_source_unsub",
+                "_voltage_unsub",
+                "_current_sensors_unsub",
+            ):
+                unsub = getattr(self, listener)
+                if unsub:
+                    unsub()
+                    setattr(self, listener, None)
             self._cancel_budget_raise()
             self._budget_entity = None
 
@@ -1190,7 +1237,10 @@ class PowerLoadBalancer:
         on into a load it does not fit. The balancer's own restores arrive
         here too, and they were already sized against the headroom when they
         were chosen, so they skip it, as does an appliance that only
-        reappeared after being unavailable.
+        reappeared after being unavailable. Nothing is vetoed while the main
+        meter cannot be trusted either: the load it would be judged against
+        is whatever the meter last said, and a house that has gone quiet
+        since would still look full.
         """
         own_restore = self._appliance_controller.consume_own_restore(entity_id)
         self._appliance_controller.remove_from_balanced_off(entity_id)
@@ -1213,6 +1263,7 @@ class PowerLoadBalancer:
                 if (
                     veto
                     and not own_restore
+                    and not self._check_meter_stale()
                     and self._power_monitor.would_exceed_budget(power_to_add)
                 ):
                     await self._appliance_controller.turn_off_appliance(
@@ -1477,13 +1528,12 @@ class PowerLoadBalancer:
         An appliance put away for the season is not watched at all, so
         nothing would ever clear a repair raised while it was still balanced.
         """
+        roles = (CONF_APPLIANCE, CONF_ENTITY_ID, CONF_CURRENT_SENSOR)
         balanced = {
-            entity
-            for sensor in self._monitored_sensors
-            for entity in (sensor.get(CONF_APPLIANCE), sensor.get(CONF_ENTITY_ID))
+            sensor.get(role) for sensor in self._monitored_sensors for role in roles
         }
         for sensor in self._all_appliances:
-            for entity in (sensor.get(CONF_APPLIANCE), sensor.get(CONF_ENTITY_ID)):
+            for entity in (sensor.get(role) for role in roles):
                 if not isinstance(entity, str) or entity in balanced:
                     continue
                 for issue_id in (
@@ -1801,14 +1851,16 @@ class PowerLoadBalancer:
 
         Every field stays fixed while the reason does: the headroom an
         appliance needs, not the headroom there is, which moves on every
-        meter reading and would write a recorder row each time.
+        meter reading and would write a recorder row each time. The need is
+        given at the nominal voltage for the same reason: the figure the
+        restore is decided on follows the voltage, and so would this.
         """
         controller = self._appliance_controller
         info = controller.get_shed_info(entity_id) or {}
         age = controller.get_balanced_off_age(entity_id)
         cooldown = controller.get_cooldown_for_appliance(entity_id)
         remaining = cooldown - age if age is not None else cooldown
-        expected = controller.get_expected_power_restoration(entity_id)
+        expected = controller.get_expected_power_restoration(entity_id, at_nominal=True)
         if expected <= 0:
             expected = self._get_sensor_power_for_appliance(entity_id)
         needs_watts = (
@@ -2038,7 +2090,7 @@ class PowerLoadBalancer:
             reason: Reason for turning off the appliance.
 
         """
-        expected_power = self._restore_size(entity_id)
+        drew = self._measured_power_for_appliance(entity_id)
         self._appliance_controller.mark_appliance_balanced_off(entity_id, reason)
         try:
             await self._appliance_controller.turn_off_appliance_service(
@@ -2057,7 +2109,7 @@ class PowerLoadBalancer:
 
         self._appliance_controller.schedule_auto_turn_on(
             entity_id,
-            expected_power,
+            drew,
             self.get_total_house_power,
             self._get_effective_budget,
         )
@@ -2083,30 +2135,16 @@ class PowerLoadBalancer:
 
         Unlike _get_sensor_power_for_appliance this never falls back to the
         nameplate or learned draw: a restore is settled only when its sensor
-        shows the draw, and the fallback made every restore look settled.
+        shows the draw, and the fallback made every restore look settled. The
+        estimate a turn-on leaves in the sensor's place is not a reading
+        either.
         """
         sensor_id = self._appliance_controller.get_sensor_for_appliance(
             appliance_entity_id
         )
         if not sensor_id:
             return 0.0
-        return self._power_monitor.get_sensor_power(sensor_id)
-
-    def _restore_size(self, entity_id: str) -> float:
-        """
-        Return what restoring a shed appliance is expected to cost.
-
-        The draw at the moment of the shed, or, for an appliance whose draw is
-        learned, the learned figure when that is higher: a tank shed while on
-        its lower level steps up later in its cycle.
-        """
-        size = self._get_sensor_power_for_appliance(entity_id)
-        if (
-            self._appliance_controller.get_power_draw_mode(entity_id)
-            == POWER_DRAW_LEARN
-        ):
-            size = max(size, self._appliance_controller.get_reference_power(entity_id))
-        return size
+        return self._power_monitor.get_measured_power(sensor_id)
 
     def _learn_draw(self, event: Any) -> None:
         """Feed an appliance's own sensor reading to what is learned of it."""
