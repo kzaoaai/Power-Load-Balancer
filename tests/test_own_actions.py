@@ -96,6 +96,32 @@ async def test_the_balancer_does_not_veto_its_own_restore(
     assert UPSTAIRS not in controller.get_balanced_off_appliances()
 
 
+async def test_a_tank_shed_while_idle_is_restored_on_its_rating(
+    hass, world, clock, setup_balancer, register_shed_platform
+):
+    """
+    A standby reading taken at the shed is not the tank's size.
+
+    The tank was on with its thermostat satisfied, reading 8 W, when the
+    sustained load shed it. Sized on those 8 W it was released into a house
+    with room for little more, and its 2050 W element followed.
+    """
+    register_shed_platform(UPSTAIRS, DOWNSTAIRS)
+    entry = await setup_balancer(power_sensors=ladder(upstairs_nameplate=TANK_VA))
+    hass.states.async_set(UPSTAIRS, "electric", {"operation_list": ["electric", "off"]})
+    hass.states.async_set(UPSTAIRS_POWER, "8", {"unit_of_measurement": "W"})
+    await hold(hass, ARM_LEVEL + 60, 75, clock)
+    assert world.services_for(UPSTAIRS) == ["shed"]
+    controller = balancer_of(hass, entry)._appliance_controller
+    assert controller.get_expected_power_restoration(UPSTAIRS) == TANK_VA
+
+    # 250 W of headroom: room for the 8 W it showed, not for its element.
+    await hold(hass, ARM_LEVEL - 250, 400, clock)
+    assert world.services_for(UPSTAIRS) == ["shed"], (
+        f"released on a standby reading: {world.services_for(UPSTAIRS)}"
+    )
+
+
 async def test_a_person_turning_on_into_an_overload_is_still_vetoed(
     hass, world, clock, setup_balancer, register_shed_platform
 ):

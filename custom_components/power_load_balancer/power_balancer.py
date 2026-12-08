@@ -26,6 +26,7 @@ from homeassistant.helpers.storage import Store
 from homeassistant.util import dt
 
 if TYPE_CHECKING:
+    import asyncio
     from collections.abc import Callable
 
     from homeassistant.config_entries import ConfigEntry
@@ -33,11 +34,27 @@ if TYPE_CHECKING:
 
 from .appliance_controller import ApplianceController
 from .balancing_engine import BalancingCallbacks, BalancingEngine
+from .battery_guard import (
+    RELEASE,
+    RELEASED_BY_LEVEL,
+    RELEASED_BY_SUPPLY,
+    SWEEP,
+    TRIP,
+    BatteryGuard,
+    battery_level,
+    clamp_cutoff,
+)
 from .clock import monotonic, wall_time
 from .const import (
+    BATTERY_RETRY_MAX_SKIPS,
     CONF_ALL_APPLIANCES,
     CONF_APPLIANCE,
     CONF_BALANCING_ENABLED,
+    CONF_BATTERY_ARMED,
+    CONF_BATTERY_CUTOFF_PERCENT,
+    CONF_BATTERY_ENTITY,
+    CONF_BATTERY_PROTECTION,
+    CONF_BATTERY_SUPPLY_STATES,
     CONF_BUDGET_RAISE_DELAY_SECONDS,
     CONF_BUDGET_SOURCE_ENTITY,
     CONF_BUDGET_SOURCE_MAP,
@@ -52,6 +69,7 @@ from .const import (
     CONF_SUSTAINED_ENABLED,
     CONF_SUSTAINED_THRESHOLD_PERCENT,
     CONF_VOLTAGE_SENSOR,
+    DEFAULT_BATTERY_CUTOFF_PERCENT,
     DEFAULT_BUDGET_RAISE_DELAY_SECONDS,
     DEFAULT_COOLDOWN_SECONDS,
     DEFAULT_FALLBACK_VOLTAGE,
@@ -67,12 +85,16 @@ from .const import (
     ISSUE_TRANSLATION_KEY_DEVICE_NOT_CONTROLLABLE,
     ISSUE_TRANSLATION_KEY_DEVICE_UNAVAILABLE,
     ISSUE_TRANSLATION_KEY_ENTITY_NOT_REGISTERED,
+    LEARN_RUNNING_FLOOR_WATT,
     MEASURE_CURRENT,
     METER_STALE_SECONDS,
     NON_BINARY_ACTIVE_STATE_DOMAINS,
     NOTIFY_BUDGET,
     NOTIFY_PROBLEM,
+    NOTIFY_RESTORE,
+    NOTIFY_SHED,
     POWER_TICK_SWEEP_SECONDS,
+    RECORD_ONLY,
     RESTORE_MARGIN_FRACTION,
     RESTORE_UNKNOWN_SIZE_FRACTION,
     SHED_STORE_VERSION,
@@ -250,6 +272,34 @@ class PowerLoadBalancer:
         )
         self._budget_source_unsub: Callable[[], None] | None = None
         self._budget_raise_unsub: Callable[[], None] | None = None
+        self._battery_entity: str | None = (
+            config_data.get(CONF_BATTERY_ENTITY) or None
+            if config_data.get(CONF_BATTERY_PROTECTION)
+            else None
+        )
+        supply_states = config_data.get(CONF_BATTERY_SUPPLY_STATES)
+        self._battery_supply_states: frozenset[str] = (
+            frozenset(str(state) for state in supply_states if isinstance(state, str))
+            if isinstance(supply_states, list)
+            else frozenset()
+        )
+        self._battery_guard: BatteryGuard | None = (
+            BatteryGuard(
+                cutoff=clamp_cutoff(
+                    config_data.get(CONF_BATTERY_CUTOFF_PERCENT),
+                    DEFAULT_BATTERY_CUTOFF_PERCENT,
+                ),
+                armed=bool(config_data.get(CONF_BATTERY_ARMED, True)),
+            )
+            if self._battery_entity
+            else None
+        )
+        self._battery_supply: bool | None = None
+        self._battery_told: set[str] = set()
+        self._battery_failed: dict[str, tuple[int, int]] = {}
+        self._battery_shed_task: asyncio.Task[None] | None = None
+        self._battery_unsub: Callable[[], None] | None = None
+        self._battery_check_unsub: Callable[[], None] | None = None
         self._pending_sensor: Any = None
         self._event_dispatcher = BalancerEventDispatcher(
             hass,
@@ -343,6 +393,13 @@ class PowerLoadBalancer:
         self._adopt_appliances_already_shed()
         appliances = saved.get("appliances") if isinstance(saved, dict) else None
         self._adopt_saved_sheds(appliances if isinstance(appliances, dict) else {})
+        held = saved.get("battery_hold") if isinstance(saved, dict) else None
+        if self._battery_guard is not None and isinstance(held, str) and held:
+            # Held for the battery before the restart. Between the cutoff and
+            # the level that ends the hold, nothing else says so, and the
+            # appliances would come back to drain it to the cutoff once more.
+            self._battery_guard.held = True
+            self._appliance_controller.battery_hold = held
 
         _LOGGER.debug("PowerLoadBalancer setup complete.")
 
@@ -464,6 +521,15 @@ class PowerLoadBalancer:
             if current is not None:
                 self._apply_source_budget(current.state, immediate=True)
 
+        if self._battery_guard is not None and self._battery_entity:
+            watched = [self._battery_entity]
+            if self._battery_supply_states and self._budget_source_entity:
+                watched.append(self._budget_source_entity)
+            self._battery_unsub = async_track_state_change_event(
+                self.hass, watched, self._handle_battery_input_change
+            )
+            self._evaluate_battery()
+
         _LOGGER.debug("PowerLoadBalancer listeners registered.")
 
     @callback
@@ -556,6 +622,294 @@ class PowerLoadBalancer:
         """Register the budget number entity so it shows source-driven changes."""
         self._budget_entity = entity
 
+    @property
+    def battery_protection_configured(self) -> bool:
+        """Return whether battery protection is set up, armed or not."""
+        return self._battery_guard is not None
+
+    @property
+    def battery_armed(self) -> bool:
+        """Return whether battery protection is switched on."""
+        return self._battery_guard is not None and self._battery_guard.armed
+
+    @property
+    def battery_cutoff(self) -> float:
+        """Return the battery level, in percent, that turns everything off."""
+        if self._battery_guard is None:
+            return float(DEFAULT_BATTERY_CUTOFF_PERCENT)
+        return self._battery_guard.cutoff
+
+    def set_battery_armed(self, armed: bool) -> None:  # noqa: FBT001
+        """Switch battery protection on or off; off gives back what it holds."""
+        if self._battery_guard is None:
+            return
+        self._battery_guard.armed = armed
+        self._evaluate_battery()
+        self._refresh_pending_sensor()
+
+    def set_battery_cutoff(self, cutoff: float) -> None:
+        """Move the cutoff, and with it the level that ends a hold."""
+        if self._battery_guard is None:
+            return
+        self._battery_guard.cutoff = clamp_cutoff(cutoff, self._battery_guard.cutoff)
+        self._evaluate_battery()
+        self._refresh_pending_sensor()
+
+    def persist_setting(self, key: str, value: Any) -> None:
+        """
+        Keep a setting changed from an entity, without reloading the entry.
+
+        The balancer already runs on the new value; the entry only has to
+        remember it for the next start.
+        """
+        new_data = {**self.entry.data, key: value}
+        new_options = dict(self.entry.options)
+        if key in new_options:
+            # Only an entry not yet migrated still keeps settings there.
+            new_options[key] = value
+        self.skip_next_reload()
+        if not self.hass.config_entries.async_update_entry(
+            self.entry, data=new_data, options=new_options
+        ):
+            # Nothing changed, so no listener ran to use the skip up.
+            self.cancel_skip_reload()
+
+    def _supply_carries_house(self) -> bool | None:
+        """
+        Return whether a supply, not the battery, carries the house.
+
+        The budget source entity names the supply. A state that says nothing
+        (unknown, unavailable, the entity not loaded yet) leaves the last
+        answer standing, as it leaves the budget. None until it has said
+        something once: after a restart the battery sensor can be back
+        before it, and "not known yet" must not read as "on the battery".
+        """
+        if not self._battery_supply_states or not self._budget_source_entity:
+            return False
+        state = self.hass.states.get(self._budget_source_entity)
+        if state is not None and state.state not in ("unknown", "unavailable"):
+            self._battery_supply = state.state in self._battery_supply_states
+        return self._battery_supply
+
+    @callback
+    def _handle_battery_input_change(self, _event: Any) -> None:
+        """Look again when the battery level or the supply changes."""
+        self._evaluate_battery()
+
+    @callback
+    def _handle_battery_check_timer(self, _now: Any) -> None:
+        """Look again once the arming dwell may have run out."""
+        self._battery_check_unsub = None
+        self._evaluate_battery()
+
+    @callback
+    def _evaluate_battery(self, *, rebalance: bool = True) -> None:
+        """
+        Start or end the hold battery protection puts on the house.
+
+        A battery that sits at one level sends no event, so a dwell under way
+        is finished by a timer. With rebalance off the caller is the balance
+        pass itself, which goes on to restore what a release has just freed.
+        """
+        guard = self._battery_guard
+        if guard is None or not self._battery_entity:
+            return
+        if self._battery_check_unsub is not None:
+            self._battery_check_unsub()
+            self._battery_check_unsub = None
+
+        now = monotonic()
+        if not self._enabled:
+            # A balancer switched off holds nothing, for the battery either.
+            if guard.stand_down():
+                self._appliance_controller.set_battery_hold(None)
+            return
+
+        state = self.hass.states.get(self._battery_entity)
+        level = battery_level(state.state) if state is not None else None
+        supply = self._supply_carries_house()
+        if supply is None and not guard.held:
+            # What carries the house is not known yet: as good as no reading.
+            level = None
+        outcome = guard.evaluate(level, supply=bool(supply), now=now)
+        if outcome in (TRIP, SWEEP) and level is not None:
+            self._battery_trip(level, again=outcome == SWEEP)
+        elif outcome == RELEASE:
+            self._battery_release(level, rebalance=rebalance)
+
+        wait = guard.seconds_to_trip(now)
+        if wait is not None:
+            # Turning an appliance off changes its state, which runs this
+            # again from inside the trip above and may have left a timer.
+            if self._battery_check_unsub is not None:
+                self._battery_check_unsub()
+            self._battery_check_unsub = async_call_later(
+                self.hass, max(wait, 1.0), self._handle_battery_check_timer
+            )
+
+    def _battery_wait_text(self) -> str:
+        """Say what a house held for the battery is waiting for."""
+        guard = self._battery_guard
+        level = guard.restore_level if guard is not None else 0.0
+        text = f"waiting for the battery to reach {level:.0f}%"
+        if self._battery_supply_states and self._budget_source_entity:
+            text += " or a supply to carry the house"
+        return text
+
+    def _battery_trip(self, level: float, *, again: bool = False) -> None:
+        """
+        Turn every balanced appliance that is on off, and hold them off.
+
+        Again is the look taken every further dwell the battery spends at or
+        below the cutoff. It finds the appliance whose turn-off failed, and
+        the one that came back on with no turn-on to refuse (a plug that
+        rejoined the network switched on). Nothing found on, nothing said,
+        and an appliance is announced once per hold however often it is
+        found.
+
+        What counts is the appliance's state, not the balancer's books: one
+        recorded as held off that is on all the same is turned off again.
+        """
+        guard = self._battery_guard
+        if guard is None:
+            return
+        controller = self._appliance_controller
+        reason = (
+            f"Battery protection: battery at {level:.0f}% (cutoff {guard.cutoff:.0f}%)"
+        )
+        if not again:
+            # Held before the first appliance goes off: a restore chosen on a
+            # reading that lands meanwhile would hand one straight back.
+            controller.set_battery_hold(reason)
+            self._battery_told.clear()
+            self._battery_failed.clear()
+        elif self._battery_shed_task is not None and not self._battery_shed_task.done():
+            # Still working through the last list; look again next dwell.
+            return
+        targets = [
+            entity_id
+            for entity_id in (
+                str(sensor_config[CONF_APPLIANCE])
+                for sensor_config in self._balancing_engine.shed_candidates(
+                    controller.is_appliance_shed, lambda _entity_id: False
+                )
+            )
+            if self._battery_due(entity_id)
+        ]
+        if again and not targets:
+            return
+        news = not again or not self._battery_told.issuperset(targets)
+        self._battery_told.update(targets)
+        if again:
+            text = f"{reason}. Found on, turning off {', '.join(targets)}."
+        else:
+            doing = (
+                f"Turning off {', '.join(targets)}" if targets else "No appliance is on"
+            )
+            text = (
+                f"{reason}. {doing}; appliances stay off, {self._battery_wait_text()}."
+            )
+        if news:
+            _LOGGER.warning("%s", text)
+        self._event_dispatcher.add_log_entry(
+            text, category=NOTIFY_SHED if news else RECORD_ONLY
+        )
+        if targets:
+            self._battery_shed_task = self.hass.async_create_task(
+                self._async_battery_shed(targets, reason)
+            )
+        self._refresh_pending_sensor()
+
+    def _battery_due(self, entity_id: str) -> bool:
+        """
+        Return whether this look tries an appliance, counting it when not.
+
+        One that would not turn off is tried again at the next look, then
+        after ever more skipped looks, up to BATTERY_RETRY_MAX_SKIPS.
+        """
+        failures, skips = self._battery_failed.get(entity_id, (0, 0))
+        if skips <= 0:
+            return True
+        self._battery_failed[entity_id] = (failures, skips - 1)
+        return False
+
+    async def _async_battery_shed(self, targets: list[str], reason: str) -> None:
+        """
+        Turn off what battery protection found on, one after the other.
+
+        Announced as one event by the caller; each appliance's own line goes
+        to the record only.
+        """
+        for entity_id in targets:
+            if not self._appliance_controller.battery_hold:
+                return
+            state = self.hass.states.get(entity_id)
+            if state is None or not self._state_is_drawing(entity_id, state):
+                continue
+            failures = self._battery_failed.get(entity_id, (0, 0))[0]
+            try:
+                await self._turn_off_appliance_for_balancing(
+                    entity_id,
+                    reason,
+                    category=RECORD_ONLY,
+                    problem_category=RECORD_ONLY if failures else NOTIFY_PROBLEM,
+                )
+            except Exception as err:  # noqa: BLE001
+                # It is tried again while the battery stays low, so only the
+                # first failure of a hold is worth a warning and a
+                # notification, and the tries grow further apart.
+                failures += 1
+                self._battery_failed[entity_id] = (
+                    failures,
+                    min(2 ** (failures - 1) - 1, BATTERY_RETRY_MAX_SKIPS),
+                )
+                log = _LOGGER.warning if failures == 1 else _LOGGER.debug
+                log("Battery protection could not turn off %s: %s", entity_id, err)
+            else:
+                self._battery_failed.pop(entity_id, None)
+        self._refresh_pending_sensor()
+
+    def _battery_release(self, level: float | None, *, rebalance: bool) -> None:
+        """End the hold; what it held comes back as any shed appliance does."""
+        guard = self._battery_guard
+        if guard is None:
+            return
+        self._appliance_controller.set_battery_hold(None)
+        self._battery_told.clear()
+        self._battery_failed.clear()
+        if guard.released_by == RELEASED_BY_SUPPLY:
+            why = "a supply carries the house"
+        elif guard.released_by == RELEASED_BY_LEVEL and level is not None:
+            why = f"battery back at {level:.0f}%"
+        else:
+            why = "protection switched off"
+        _LOGGER.info("Battery protection ended: %s", why)
+        self._event_dispatcher.add_log_entry(
+            f"Battery protection ended: {why}. Appliances come back as they fit.",
+            category=NOTIFY_RESTORE,
+        )
+        if rebalance:
+            self.async_check_and_balance()
+        else:
+            self._refresh_pending_sensor()
+
+    def _battery_snapshot(self, now: float) -> dict[str, Any]:
+        """Return the state of battery protection for diagnostics."""
+        guard = self._battery_guard
+        if guard is None:
+            return {"configured": False}
+        state = (
+            self.hass.states.get(self._battery_entity) if self._battery_entity else None
+        )
+        return {
+            "configured": True,
+            **guard.snapshot(now),
+            "level_percent": battery_level(state.state) if state is not None else None,
+            "supply_states": sorted(self._battery_supply_states),
+            "supply_carries_house": self._battery_supply,
+            "hold": self._appliance_controller.battery_hold,
+        }
+
     def _record_availability_event(self, event: dict[str, Any]) -> None:
         """Record an availability event for diagnostics history."""
         self._availability_events.append(event)
@@ -604,6 +958,9 @@ class PowerLoadBalancer:
         )
         if self._budget_source_entity:
             tracked.append((self._budget_source_entity, "budget_source"))
+        if self._battery_entity:
+            # A dead battery sensor neither trips nor ends a hold.
+            tracked.append((self._battery_entity, "battery_sensor"))
         return tracked
 
     @callback
@@ -913,6 +1270,8 @@ class PowerLoadBalancer:
                 "_budget_source_unsub",
                 "_voltage_unsub",
                 "_current_sensors_unsub",
+                "_battery_unsub",
+                "_battery_check_unsub",
             ):
                 unsub = getattr(self, listener)
                 if unsub:
@@ -971,6 +1330,7 @@ class PowerLoadBalancer:
         self._enabled = enabled
         self._reset_sustained_tracking()
         self._unverified_sheds.clear()
+        self._evaluate_battery()
         self._refresh_pending_sensor()
         _LOGGER.info("Power Load Balancer %s", "enabled" if enabled else "disabled")
 
@@ -1116,6 +1476,8 @@ class PowerLoadBalancer:
         """Disable balancing and restore all balanced-off appliances."""
         self._enabled = False
         self._reset_sustained_tracking()
+        # Ends a battery hold: everything held is handed back below.
+        self._evaluate_battery(rebalance=False)
         self._refresh_pending_sensor()
         _LOGGER.info(
             "Power Load Balancer disabled, restoring all balanced-off appliances"
@@ -1243,15 +1605,32 @@ class PowerLoadBalancer:
         since would still look full.
         """
         own_restore = self._appliance_controller.consume_own_restore(entity_id)
+        # Held for the battery, nothing comes on: not a person's turn-on, and
+        # not a restore of the balancer's own either. One of those can only
+        # arrive here if it was on its way when the hold began.
+        refused = (
+            self._enabled and veto and bool(self._appliance_controller.battery_hold)
+        )
         self._appliance_controller.remove_from_balanced_off(entity_id)
         if not own_restore:
             # A person took the appliance back, so a pending automatic
             # turn-on is moot. When the balancer restored it, that pending
             # turn-on may be the very task making this change, and cancelling
             # it mid-call would drop its logbook entry and notification.
-            self._appliance_controller.cancel_scheduled_turn_on(entity_id)
+            # Refused, the appliance goes straight back to being held, and
+            # keeps the size it was shed with.
+            self._appliance_controller.cancel_scheduled_turn_on(
+                entity_id, keep_size=refused
+            )
 
         if not self._enabled:
+            return
+
+        if refused:
+            what = "restore undone" if own_restore else "turn-on vetoed"
+            await self._appliance_controller.turn_off_appliance(
+                entity_id, reason=f"{what}: {self._battery_wait_text()}"
+            )
             return
 
         for sensor_config in self._monitored_sensors:
@@ -1376,6 +1755,10 @@ class PowerLoadBalancer:
     @callback
     def async_check_and_balance(self) -> None:  # noqa: PLR0912
         """Check power usage and perform balancing if necessary."""
+        # Looked at on every pass as well as on its own events and timer: it
+        # needs no meter, and the pass below must already know of a hold.
+        self._evaluate_battery(rebalance=False)
+
         if not self._enabled:
             self._refresh_pending_sensor()
             return
@@ -1870,7 +2253,10 @@ class PowerLoadBalancer:
         )
 
         due_at = None
-        if remaining > 0:
+        if controller.battery_hold:
+            # A fixed sentence: the level it waits for, not the level now.
+            reason = self._battery_wait_text()
+        elif remaining > 0:
             due_at = self._due_at(remaining)
             reason = "waiting out the cooldown"
         elif controller.restore_spacing_remaining() > 0:
@@ -1960,6 +2346,7 @@ class PowerLoadBalancer:
             "monitored_sensor_count": len(self._monitored_sensors),
             "monitored_sensors": self._monitored_sensors,
             "is_over_budget": self._was_over_budget,
+            "battery_protection": self._battery_snapshot(now),
             "sustained_shedding": {
                 "enabled": self._sustained_enabled,
                 "threshold_percent": self._sustained_threshold_percent,
@@ -2001,15 +2388,15 @@ class PowerLoadBalancer:
     @callback
     def _balance_up(self) -> None:
         """Turn on appliances that can safely fit within power budget."""
+        if self._appliance_controller.battery_hold:
+            return
         callbacks = BalancingCallbacks(
             get_total_power=self.get_total_house_power,
             get_expected_power_restoration=(
                 self._appliance_controller.get_expected_power_restoration
             ),
             get_sensor_power_for_appliance=self._get_sensor_power_for_appliance,
-            cancel_scheduled_turn_on=(
-                self._appliance_controller.cancel_scheduled_turn_on
-            ),
+            cancel_scheduled_turn_on=self._cancel_turn_on_timer,
             reduce_estimated_power=self._power_monitor.reduce_estimated_power,
             is_appliance_balanced_off=(
                 self._appliance_controller.is_appliance_balanced_off
@@ -2064,8 +2451,25 @@ class PowerLoadBalancer:
             self._appliance_controller.forget_own_restore(entity_id)
             self._appliance_controller.restart_cooldown(entity_id)
             return
+        if self._appliance_controller.battery_hold:
+            # The battery fell to the cutoff while this turn-on was on its
+            # way. The appliance stays on the books as held, with its size:
+            # the turn-on handler turns it off when its state shows it on,
+            # or already has.
+            return
         self._appliance_controller.remove_from_balanced_off(entity_id)
         self._appliance_controller.note_restore_settling(entity_id, expected_power)
+        self._appliance_controller.forget_expected_power_restoration(entity_id)
+
+    def _cancel_turn_on_timer(self, entity_id: str) -> None:
+        """
+        Stop an appliance's cooldown timer ahead of a restore, keeping its size.
+
+        The size goes once the appliance is back on. Dropped here, a turn-on
+        that did nothing left the next attempt to size it on its reference
+        alone, or as an appliance never measured.
+        """
+        self._appliance_controller.cancel_scheduled_turn_on(entity_id, keep_size=True)
 
     @callback
     def _balance_down(self, reason: str | None = None) -> bool:
@@ -2080,7 +2484,12 @@ class PowerLoadBalancer:
         )
 
     async def _turn_off_appliance_for_balancing(
-        self, entity_id: str, reason: str
+        self,
+        entity_id: str,
+        reason: str,
+        *,
+        category: str = NOTIFY_SHED,
+        problem_category: str = NOTIFY_PROBLEM,
     ) -> None:
         """
         Turn off an appliance for balancing and schedule auto turn on.
@@ -2088,13 +2497,18 @@ class PowerLoadBalancer:
         Args:
             entity_id: Entity ID of the appliance to turn off.
             reason: Reason for turning off the appliance.
+            category: The notification category of its line in the event log.
+            problem_category: The category of the line written when it fails.
 
         """
-        drew = self._measured_power_for_appliance(entity_id)
+        drew = self._running_draw_for_appliance(entity_id)
         self._appliance_controller.mark_appliance_balanced_off(entity_id, reason)
         try:
             await self._appliance_controller.turn_off_appliance_service(
-                entity_id, reason
+                entity_id,
+                reason,
+                category=category,
+                problem_category=problem_category,
             )
         except Exception:
             if self._appliance_controller.has_stopped(entity_id):
@@ -2146,19 +2560,39 @@ class PowerLoadBalancer:
             return 0.0
         return self._power_monitor.get_measured_power(sensor_id)
 
+    def _running_draw_for_appliance(self, appliance_entity_id: str) -> float:
+        """
+        Return what a running appliance's sensor reads, 0 when it is not running.
+
+        What is kept of a shed appliance to size its restore. A reading under
+        the learner's running floor is standby, not a size: a tank shed while
+        its thermostat was satisfied was released into 8 W of headroom, held
+        8 W for it, and then drew its whole element.
+        """
+        sensor_id = self._appliance_controller.get_sensor_for_appliance(
+            appliance_entity_id
+        )
+        if (
+            not sensor_id
+            or self._power_monitor.get_sensor_watts(sensor_id)
+            < LEARN_RUNNING_FLOOR_WATT
+        ):
+            return 0.0
+        return self._power_monitor.get_measured_power(sensor_id)
+
     def _learn_draw(self, event: Any) -> None:
         """Feed an appliance's own sensor reading to what is learned of it."""
         sensor_id = event.data.get("entity_id")
         appliance = self._appliance_controller.get_appliance_for_sensor(sensor_id)
         if appliance is None:
             return
+        as_read = self._power_monitor.get_sensor_watts(sensor_id)
         watts = self._units.learn(
-            self._power_monitor.get_sensor_watts(sensor_id),
-            self._appliance_controller.get_load_type(appliance),
+            as_read, self._appliance_controller.get_load_type(appliance)
         )
         learner = self._appliance_controller.learner
         before = learner.learned(appliance)
-        if learner.add(appliance, watts):
+        if learner.add(appliance, watts, as_read=as_read):
             self._schedule_draw_save()
             if learner.learned(appliance) != before:
                 for listener in list(self._appliance_listeners):

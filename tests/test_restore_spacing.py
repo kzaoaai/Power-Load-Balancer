@@ -337,6 +337,50 @@ async def test_a_reading_during_a_timer_restore_starts_no_second_restore(  # noq
     assert _releases(world) == [], _releases(world)
 
 
+async def test_a_meter_restore_that_could_do_nothing_keeps_its_size(
+    hass, world, clock, setup_balancer, monkeypatch
+):
+    """
+    The meter path stops the timer before its turn-on is sent; the size stays.
+
+    Stopping the timer used to drop what the appliance drew when it was shed.
+    When the turn-on then did nothing, the next attempt sized the appliance
+    as one never measured.
+    """
+    entry = await setup_balancer(power_sensors=ladder(include_heater=True))
+    controller = balancer_of(hass, entry)._appliance_controller
+    attempts: list[str] = []
+
+    async def _could_not(entity_id: str, reason: str | None = None) -> bool:
+        attempts.append(entity_id)
+        return False
+
+    monkeypatch.setattr(controller, "turn_on_appliance_service", _could_not)
+    controller.mark_appliance_balanced_off(HEATER, "test shed")
+    controller.schedule_auto_turn_on(HEATER, 1000, lambda: 3000.0, lambda: ARM_LEVEL)
+    await hold(hass, 1000, 130, clock)
+    await hass.async_block_till_done()
+
+    assert attempts == [HEATER], attempts
+    assert HEATER in controller.get_balanced_off_appliances()
+    assert controller.get_expected_power_restoration(HEATER) == 1000
+
+
+async def test_a_meter_restore_that_worked_forgets_its_size(
+    hass, world, clock, setup_balancer
+):
+    """Once the appliance is back on, the size kept for its restore is gone."""
+    entry = await setup_balancer(power_sensors=ladder(include_heater=True))
+    controller = balancer_of(hass, entry)._appliance_controller
+    controller.mark_appliance_balanced_off(HEATER, "test shed")
+    controller.schedule_auto_turn_on(HEATER, 1000, lambda: 3000.0, lambda: ARM_LEVEL)
+    await hold(hass, 1000, 130, clock)
+    await hass.async_block_till_done()
+
+    assert HEATER not in controller.get_balanced_off_appliances()
+    assert HEATER not in controller._expected_power_restoration
+
+
 async def test_a_timer_restore_that_could_do_nothing_holds_no_headroom(
     hass, world, clock, setup_balancer, monkeypatch
 ):

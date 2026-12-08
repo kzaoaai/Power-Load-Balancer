@@ -43,6 +43,7 @@ from .const import (
     RESTORE_SPACING_SECONDS,
     RESTORE_UNKNOWN_SIZE_FRACTION,
     SHED_AWARE_PLATFORMS,
+    SHED_SIZE_BASIS_NOMINAL,
     SHED_STORE_SAVE_DELAY_SECONDS,
     appliance_control_issue_id,
 )
@@ -112,9 +113,21 @@ class ApplianceController:
         self.learner = DrawLearner()
         self.power_of: Callable[[str], float] = lambda _entity_id: 0.0
         self.meter_paused: Callable[[], bool] = lambda: False
+        # Set while battery protection holds every appliance off, to the
+        # reason it gave. No restore starts while it is set, on the meter
+        # path or the cooldown timer, and it is saved with the sheds: the
+        # appliances it holds are the ones a restart must not hand back.
+        self.battery_hold: str | None = None
         self.units = UnitModel()
         self._last_restore_at: float | None = None
         self._store: Store[dict[str, Any]] | None = None
+
+    def set_battery_hold(self, reason: str | None) -> None:
+        """Start (with its reason) or end the hold battery protection puts on."""
+        if reason == self.battery_hold:
+            return
+        self.battery_hold = reason
+        self._schedule_save()
 
     def attach_store(self, store: Store[dict[str, Any]]) -> None:
         """Persist the shed bookkeeping to this store from now on."""
@@ -123,6 +136,7 @@ class ApplianceController:
     def _shed_snapshot(self) -> dict[str, Any]:
         """Return what must survive a restart for every appliance held off."""
         return {
+            "battery_hold": self.battery_hold,
             "appliances": {
                 entity_id: {
                     "reason": info.get("reason"),
@@ -130,10 +144,11 @@ class ApplianceController:
                     "operation_mode": self._previous_operation_modes.get(entity_id),
                     "expected_power": self._expected_power_restoration.get(entity_id),
                     "unit": self.units.unit,
+                    "basis": SHED_SIZE_BASIS_NOMINAL,
                     "shed_at": info.get("shed_at"),
                 }
                 for entity_id, info in self._balanced_off_appliances.items()
-            }
+            },
         }
 
     def _schedule_save(self) -> None:
@@ -181,7 +196,21 @@ class ApplianceController:
         # carry none and are watts) would be read a factor of 230 off; the
         # appliance is then sized as one that was never measured.
         same_unit = record.get("unit", "W") == self.units.unit
-        if same_unit and isinstance(expected_power, int | float) and expected_power > 0:
+        # In current mode a size is kept as it is at the nominal voltage since
+        # 2.2.2; before, it was kept at the voltage of the shed, which the
+        # record does not name. Read as a size at 230 V, a tank shed in a sag
+        # would come back undersized once more. Watts do not follow the
+        # voltage, so a record in watts is the same either way.
+        at_nominal = (
+            not self.units.current_mode
+            or record.get("basis") == SHED_SIZE_BASIS_NOMINAL
+        )
+        if (
+            same_unit
+            and at_nominal
+            and isinstance(expected_power, int | float)
+            and expected_power > 0
+        ):
             self._expected_power_restoration[entity_id] = float(expected_power)
         self._schedule_save()
 
@@ -390,12 +419,18 @@ class ApplianceController:
         """
         return list(self._balanced_off_appliances.keys())
 
-    def cancel_scheduled_turn_on(self, entity_id: str) -> None:
+    def cancel_scheduled_turn_on(
+        self, entity_id: str, *, keep_size: bool = False
+    ) -> None:
         """
         Cancel a scheduled automatic turn-on for an appliance.
 
         Args:
             entity_id: Entity ID of the appliance.
+            keep_size: Keep what the appliance drew when it was shed. A
+                restore chosen on a meter reading stops the timer before its
+                turn-on is sent; when that turn-on does nothing, the next
+                attempt still needs the size.
 
         """
         if entity_id in self._scheduled_auto_turn_ons:
@@ -403,7 +438,12 @@ class ApplianceController:
             if not task.done():
                 task.cancel()
             self._scheduled_auto_turn_ons.pop(entity_id, None)
-            self._expected_power_restoration.pop(entity_id, None)
+            if not keep_size:
+                self._expected_power_restoration.pop(entity_id, None)
+
+    def forget_expected_power_restoration(self, entity_id: str) -> None:
+        """Drop the size kept for an appliance that is back on."""
+        self._expected_power_restoration.pop(entity_id, None)
 
     def set_expected_power_restoration(
         self, entity_id: str, expected_power: float
@@ -429,7 +469,8 @@ class ApplianceController:
         counts when it is higher (a tank shed on its lower level steps up
         later), and so does a rated current (watts miss a compressor's power
         factor, and an AC shed while only its fan ran restarts its
-        compressor). A fixed draw only stands in when nothing was measured.
+        compressor). A fixed draw only stands in when the appliance was not
+        measured running: the balancer keeps no standby reading as a size.
         With at_nominal the figure is the one at the nominal voltage, which
         stays put while the appliance waits.
         """
@@ -1046,7 +1087,7 @@ class ApplianceController:
         Args:
             entity_id: Entity ID of the appliance.
             expected_power: What its sensor showed it drawing when it was
-                shed, in engine units; 0 when it showed nothing.
+                shed, in engine units; 0 when it was not running.
             get_total_power_callback: Callback to get current total power.
             get_power_budget_callback: Callback returning the effective budget
                 in watts, read at restore time so budget changes made during
@@ -1103,6 +1144,14 @@ class ApplianceController:
                         logger.debug(
                             "Auto turn-on deferred: the main meter cannot be "
                             "trusted; the meter path restores it once it can",
+                            entity_id=entity_to_restore,
+                        )
+                        return
+
+                    if self.battery_hold:
+                        logger.debug(
+                            "Auto turn-on deferred: held off for the battery; "
+                            "the meter path restores it once that is over",
                             entity_id=entity_to_restore,
                         )
                         return
@@ -1233,6 +1282,11 @@ class ApplianceController:
             self.forget_own_restore(entity_id)
             self.restart_cooldown(entity_id)
             return False
+        if self.battery_hold:
+            # The battery fell to the cutoff while the turn-on was on its
+            # way. The balancer turns the appliance off again when its state
+            # shows it on; it keeps its size and is no restore to wait on.
+            return True
         self.note_restore_settling(entity_id, expected_power)
         self._expected_power_restoration.pop(entity_id, None)
         return True
@@ -1404,7 +1458,13 @@ class ApplianceController:
             ) from exc
 
     async def turn_off_appliance_service(
-        self, entity_id: str, reason: str, context: Context | None = None
+        self,
+        entity_id: str,
+        reason: str,
+        context: Context | None = None,
+        *,
+        category: str = NOTIFY_SHED,
+        problem_category: str = NOTIFY_PROBLEM,
     ) -> None:
         """
         Handle the turn_off_appliance service call.
@@ -1416,6 +1476,8 @@ class ApplianceController:
             entity_id: Entity ID of the appliance to turn off.
             reason: Reason for turning off the appliance.
             context: Optional Home Assistant context.
+            category: The notification category of its line in the event log.
+            problem_category: The category of the line written when it fails.
 
         """
         logger = ContextLogger(_LOGGER, "service").new_operation(
@@ -1477,7 +1539,7 @@ class ApplianceController:
             if self._event_log_sensor:
                 self._event_log_sensor.add_log_entry(
                     f"Service call: Turned off {entity_id}. Reason: {reason}",
-                    category=NOTIFY_SHED,
+                    category=category,
                 )
 
         except (EntityNotFoundError, EntityUnavailableError) as exc:
@@ -1499,7 +1561,7 @@ class ApplianceController:
                 self._event_log_sensor.add_log_entry(
                     f"Service call failed: Cannot turn off {entity_id}. "
                     f"Error: {exc.error_code}",
-                    category=NOTIFY_PROBLEM,
+                    category=problem_category,
                 )
             msg = f"Cannot control appliance {entity_id}: {exc}"
             raise ApplianceControlError(
@@ -1513,7 +1575,7 @@ class ApplianceController:
                 self._event_log_sensor.add_log_entry(
                     f"Service call failed: Turn off {entity_id}. "
                     "Error: Service call failed",
-                    category=NOTIFY_PROBLEM,
+                    category=problem_category,
                 )
             msg = f"Failed to turn off appliance {entity_id}: {exc}"
             raise ApplianceControlError(
@@ -1527,7 +1589,7 @@ class ApplianceController:
                 self._event_log_sensor.add_log_entry(
                     f"Service call failed: Turn off {entity_id}. "
                     f"Error: {type(exc).__name__}",
-                    category=NOTIFY_PROBLEM,
+                    category=problem_category,
                 )
             msg = f"Unexpected error turning off appliance {entity_id}: {exc}"
             raise ApplianceControlError(
@@ -1689,6 +1751,7 @@ class ApplianceController:
         self._settling.clear()
         self._restores_in_flight.clear()
         self._last_restore_at = None
+        self.battery_hold = None
 
     def get_diagnostics_snapshot(self) -> dict[str, Any]:
         """Return runtime diagnostics data for troubleshooting."""

@@ -124,6 +124,7 @@
         "menu_options": {
           "edit_main_sensor": "Impostazioni principali",
           "edit_notifications": "Notifiche",
+          "battery": "Protezione batteria",
           "appliances": "Apparecchi e ordine di distacco",
           "finish": "Salva"
         }
@@ -180,6 +181,20 @@
           "budget_source_entity": "Un sensore, select o input select il cui stato sceglie il budget.",
           "budget_raise_delay_seconds": "Un budget più basso si applica subito; uno più alto attende questo tempo, così una fonte che torna per un attimo non riceve di nuovo gli apparecchi."
         }
+      },
+      "battery": {
+        "title": "Protezione batteria",
+        "description": "Per una casa che può funzionare a batteria. Quando la batteria scende alla soglia, tutti gli apparecchi bilanciati vengono spenti, così quello che resta va al resto della casa. Si riaccendono da soli, dal più importante, quando una fonte di alimentazione torna a sostenere la casa oppure quando la batteria è {margin} punti sopra la soglia.\n\nAttivando questa funzione, al dispositivo Power Load Balancer si aggiungono due entità, che agiscono subito, senza ricaricare:\n- **Soglia batteria**: un cursore da {min_cutoff} a {max_cutoff} %, che parte da {default_cutoff} %.\n- **Protezione batteria**: un interruttore per sospendere la protezione senza perdere la soglia. Da spento, tutto ciò che era trattenuto per la batteria viene restituito.\n\nTieni la soglia sopra il livello al quale l'inverter si spegne, e sotto il livello al quale l'inverter richiama da solo una fonte di alimentazione. A quel livello o sopra, gli apparecchi si spegnerebbero poco prima dell'arrivo dell'alimentazione.",
+        "data": {
+          "battery_protection": "Protezione batteria",
+          "battery_entity": "Sensore del livello della batteria",
+          "battery_supply_states": "Stati in cui una fonte di alimentazione sostiene la casa"
+        },
+        "data_description": {
+          "battery_protection": "Predefinito: disattivata. Da disattivata, la batteria non viene letta e le due entità vengono rimosse.",
+          "battery_entity": "La carica della batteria in percentuale, da 0 a 100. Necessario finché la protezione è attiva. Il livello deve restare alla soglia o sotto per {dwell} secondi prima che qualcosa venga spento. Una lettura sconosciuta, non disponibile o fuori da 0-100 non cambia nulla: non spegne e non restituisce nulla.",
+          "battery_supply_states": "Stati dell'entità sorgente del budget variabile in cui la rete o un generatore alimentano la casa. In questi stati nulla viene spento per la batteria, e ciò che è trattenuto viene restituito subito. Lascia fuori gli stati in cui la casa va a batteria o a solare. Predefinito: nessuno, e allora solo il livello della batteria restituisce gli apparecchi."
+        }
       }
     },
     "error": {
@@ -189,7 +204,8 @@
       "source_entity_required": "Scegli l'entità che il budget segue, oppure imposta il budget come fisso.",
       "main_sensor_not_current": "Quando si misura la corrente, il sensore principale deve misurare una corrente (A o mA).",
       "main_sensor_not_power": "Quando si misura la potenza, il sensore principale deve misurare una potenza (W o VA). Per usare un sensore di corrente, imposta Misura in su Corrente.",
-      "budget_too_large": "In ampere il budget non può superare 1000 A."
+      "budget_too_large": "In ampere il budget non può superare 1000 A.",
+      "battery_entity_required": "Scegli il sensore del livello della batteria, oppure disattiva la protezione batteria."
     }
   },
   "entity": {
@@ -199,11 +215,17 @@
       },
       "appliance_balancing": {
         "name": "PLB abilitato"
+      },
+      "battery_protection": {
+        "name": "Protezione batteria"
       }
     },
     "number": {
       "power_budget": {
         "name": "Budget di potenza"
+      },
+      "battery_cutoff": {
+        "name": "Soglia batteria"
       }
     },
     "sensor": {

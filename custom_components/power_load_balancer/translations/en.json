@@ -124,6 +124,7 @@
         "menu_options": {
           "edit_main_sensor": "Main settings",
           "edit_notifications": "Notifications",
+          "battery": "Battery protection",
           "appliances": "Appliances and shed order",
           "finish": "Save"
         }
@@ -180,6 +181,20 @@
           "budget_source_entity": "A sensor, select or input select whose state picks the budget.",
           "budget_raise_delay_seconds": "A lower budget applies at once; a higher one waits this long, so a supply that comes back for a moment does not get appliances restored onto it."
         }
+      },
+      "battery": {
+        "title": "Battery protection",
+        "description": "For a house that can run on a battery. When the battery falls to the cutoff, every balanced appliance is turned off, so what is left goes to the rest of the house. They come back by themselves, most important first, when a supply carries the house again or when the battery is {margin} points above the cutoff.\n\nSwitching this on adds two entities to the Power Load Balancer device, and both act at once, with no reload:\n- **Battery cutoff**: a slider from {min_cutoff} to {max_cutoff} %, starting at {default_cutoff} %.\n- **Battery protection**: a switch to pause protection without losing the cutoff. Switched off, anything held for the battery is given back.\n\nKeep the cutoff above the level at which the inverter shuts down, and below the level at which the inverter calls for a supply by itself. At or above that level the appliances would go off just before the supply arrives.",
+        "data": {
+          "battery_protection": "Battery protection",
+          "battery_entity": "Battery level sensor",
+          "battery_supply_states": "States in which a supply carries the house"
+        },
+        "data_description": {
+          "battery_protection": "Default: off. Off, the battery is not read and the two entities are removed.",
+          "battery_entity": "The battery's charge in percent, 0 to 100. Needed while protection is on. The level has to stay at or below the cutoff for {dwell} seconds before anything is turned off. A reading that is unknown, unavailable or outside 0 to 100 changes nothing: it turns nothing off and gives nothing back.",
+          "battery_supply_states": "States of the variable budget's source entity in which a grid or a generator powers the house. In these states nothing is turned off for the battery, and what is held is given back at once. Leave out the states in which the house runs on the battery or on solar. Default: none, and then only the battery level gives appliances back."
+        }
       }
     },
     "error": {
@@ -189,7 +204,8 @@
       "source_entity_required": "Choose the entity the budget follows, or switch the budget to fixed.",
       "main_sensor_not_current": "When measuring current, the main sensor must measure current (A or mA).",
       "main_sensor_not_power": "When measuring power, the main sensor must measure power (W or VA). Switch Measure in to Current to use a current sensor.",
-      "budget_too_large": "In amps the budget cannot be above 1000 A."
+      "budget_too_large": "In amps the budget cannot be above 1000 A.",
+      "battery_entity_required": "Choose the battery level sensor, or switch battery protection off."
     }
   },
   "entity": {
@@ -199,11 +215,17 @@
       },
       "appliance_balancing": {
         "name": "PLB enable"
+      },
+      "battery_protection": {
+        "name": "Battery protection"
       }
     },
     "number": {
       "power_budget": {
         "name": "Power Budget"
+      },
+      "battery_cutoff": {
+        "name": "Battery cutoff"
       }
     },
     "sensor": {

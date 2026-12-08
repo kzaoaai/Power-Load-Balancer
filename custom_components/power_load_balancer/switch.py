@@ -10,7 +10,14 @@ from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.restore_state import RestoreEntity
 
 from .appliance_entities import ApplianceEntity, add_appliance_entities
-from .const import CONF_BALANCING_ENABLED, DEVICE_MANUFACTURER, DEVICE_MODEL, DOMAIN
+from .const import (
+    CONF_BALANCING_ENABLED,
+    CONF_BATTERY_ARMED,
+    DEVICE_MANUFACTURER,
+    DEVICE_MODEL,
+    DOMAIN,
+)
+from .entity_cleanup import remove_entity_no_longer_provided
 
 if TYPE_CHECKING:
     from homeassistant.config_entries import ConfigEntry, ConfigSubentry
@@ -32,6 +39,12 @@ async def async_setup_entry(
 
     power_balancer: PowerLoadBalancer = hass.data[DOMAIN][config_entry.entry_id]
     async_add_entities([PowerLoadBalancerEnabledSwitch(power_balancer)])
+    if power_balancer.battery_protection_configured:
+        async_add_entities([BatteryProtectionSwitch(power_balancer)])
+    else:
+        remove_entity_no_longer_provided(
+            hass, "switch", battery_protection_unique_id(config_entry.entry_id)
+        )
     add_appliance_entities(
         config_entry,
         async_add_entities,
@@ -84,6 +97,57 @@ class ApplianceBalancingSwitch(ApplianceEntity, SwitchEntity):
         await self._balancer.async_set_appliance_balancing(
             self._subentry_id, enabled=False
         )
+
+
+def battery_protection_unique_id(entry_id: str) -> str:
+    """Return the unique id of an entry's battery protection switch."""
+    return f"{entry_id}_battery_protection"
+
+
+class BatteryProtectionSwitch(SwitchEntity):
+    """
+    Whether a low battery turns the balanced appliances off.
+
+    Kept apart from the cutoff so that switching protection off for a night
+    leaves the cutoff where it was. Switched off, nothing is held for the
+    battery, and what was held comes back as any shed appliance does. The
+    state lives in the config entry, written without a reload.
+    """
+
+    _attr_should_poll = False
+    _attr_has_entity_name = True
+    _attr_translation_key = "battery_protection"
+    _attr_icon = "mdi:battery-alert-variant-outline"
+
+    def __init__(self, balancer: PowerLoadBalancer) -> None:
+        """Initialize the switch."""
+        self._balancer = balancer
+        self._attr_unique_id = battery_protection_unique_id(balancer.entry.entry_id)
+        self._attr_device_info = DeviceInfo(
+            identifiers={(DOMAIN, balancer.entry.entry_id)},
+            name="Power Load Balancer",
+            manufacturer=DEVICE_MANUFACTURER,
+            model=DEVICE_MODEL,
+        )
+
+    @property
+    def is_on(self) -> bool:
+        """Return True while battery protection is armed."""
+        return self._balancer.battery_armed
+
+    async def async_turn_on(self, **_kwargs: Any) -> None:
+        """Arm battery protection."""
+        self._set(armed=True)
+
+    async def async_turn_off(self, **_kwargs: Any) -> None:
+        """Disarm battery protection and give back what it holds."""
+        self._set(armed=False)
+
+    def _set(self, *, armed: bool) -> None:
+        """Apply the new state now and keep it for the next start."""
+        self._balancer.set_battery_armed(armed)
+        self._balancer.persist_setting(CONF_BATTERY_ARMED, armed)
+        self.async_write_ha_state()
 
 
 class PowerLoadBalancerEnabledSwitch(SwitchEntity, RestoreEntity):

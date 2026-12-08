@@ -313,6 +313,27 @@ async def test_a_resistive_reading_is_learned_at_230_v(hass, current_mode):
     assert learned == round(1001 * (230 / 207) ** 2)
 
 
+async def test_a_small_appliance_is_learned_above_230_v(hass, current_mode):
+    """
+    A 54 W reading at 250 V is a running one, though it scales to under 50 W.
+
+    The floor that tells running from standby is for the reading as the
+    sensor gave it. Applied to the figure scaled to 230 V, it dropped every
+    reading of a small appliance whenever the voltage was high.
+    """
+    entry = await current_mode()
+    balancer = balancer_of(hass, entry)
+    hass.states.async_set(VOLTAGE, "250", {"unit_of_measurement": "V"})
+    for reading in range(25):
+        hass.states.async_set(
+            UPSTAIRS_POWER, str(53 + reading % 2), {"unit_of_measurement": "W"}
+        )
+        await hass.async_block_till_done()
+    learned, samples = balancer.learned_draw(UPSTAIRS)
+    assert samples == 25
+    assert learned == round(54 * (230 / 250) ** 2)
+
+
 async def test_a_shed_saved_in_watts_is_not_read_as_amps(hass, current_mode):
     """A record from power mode keeps the shed but not its size."""
     entry = await current_mode()
@@ -320,9 +341,38 @@ async def test_a_shed_saved_in_watts_is_not_read_as_amps(hass, current_mode):
     controller.adopt_saved_record(UPSTAIRS, {"reason": "x", "expected_power": 2050})
     assert controller._expected_power_restoration.get(UPSTAIRS) is None
     controller.adopt_saved_record(
-        UPSTAIRS, {"reason": "x", "expected_power": 2050, "unit": "A"}, mark=False
+        UPSTAIRS,
+        {"reason": "x", "expected_power": 2050, "unit": "A", "basis": "nominal"},
+        mark=False,
     )
     assert controller._expected_power_restoration[UPSTAIRS] == 2050
+
+
+async def test_a_size_saved_by_2_2_1_in_amps_is_not_read_as_a_size_at_230_v(
+    hass, current_mode
+):
+    """
+    A record from before sizes were kept at 230 V keeps the shed, not its size.
+
+    2.2.1 saved what the appliance drew at the voltage of the shed and did not
+    save that voltage. Taken as the size at 230 V, a tank shed in a sag is
+    restored undersized: the fault 2.2.2 fixed, once more after the upgrade.
+    """
+    entry = await current_mode()
+    controller = balancer_of(hass, entry)._appliance_controller
+    controller.adopt_saved_record(
+        UPSTAIRS, {"reason": "x", "expected_power": 1667, "unit": "A"}
+    )
+    assert UPSTAIRS in controller.get_balanced_off_appliances()
+    assert controller._expected_power_restoration.get(UPSTAIRS) is None
+
+
+async def test_a_size_saved_in_watts_needs_no_voltage(hass, setup_balancer):
+    """In power mode a saved size is watts whatever the voltage was."""
+    entry = await setup_balancer()
+    controller = balancer_of(hass, entry)._appliance_controller
+    controller.adopt_saved_record(UPSTAIRS, {"reason": "x", "expected_power": 1700})
+    assert controller._expected_power_restoration[UPSTAIRS] == 1700
 
 
 async def test_a_restore_is_sized_at_the_voltage_it_returns_to(
@@ -426,6 +476,7 @@ async def test_a_size_saved_before_a_restart_follows_the_voltage(hass, current_m
     record = controller._shed_snapshot()["appliances"][UPSTAIRS]
     assert record["expected_power"] == pytest.approx(TANK_VA)
     assert record["unit"] == "A"
+    assert record["basis"] == "nominal"
 
 
 async def test_switching_to_current_converts_the_budgets(hass, setup_balancer):

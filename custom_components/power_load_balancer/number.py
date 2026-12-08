@@ -11,11 +11,15 @@ from homeassistant.helpers.device_registry import DeviceInfo
 
 from .const import (
     AMPS_BUDGET_MAX,
+    BATTERY_CUTOFF_MAX_PERCENT,
+    BATTERY_CUTOFF_MIN_PERCENT,
+    CONF_BATTERY_CUTOFF_PERCENT,
     CONF_POWER_BUDGET_WATT,
     DEVICE_MANUFACTURER,
     DEVICE_MODEL,
     DOMAIN,
 )
+from .entity_cleanup import remove_entity_no_longer_provided
 
 if TYPE_CHECKING:
     from homeassistant.config_entries import ConfigEntry
@@ -36,6 +40,61 @@ async def async_setup_entry(
 
     power_balancer: PowerLoadBalancer = hass.data[DOMAIN][config_entry.entry_id]
     async_add_entities([PowerBudgetNumber(power_balancer, config_entry)])
+    if power_balancer.battery_protection_configured:
+        async_add_entities([BatteryCutoffNumber(power_balancer)])
+    else:
+        remove_entity_no_longer_provided(
+            hass, "number", battery_cutoff_unique_id(config_entry.entry_id)
+        )
+
+
+def battery_cutoff_unique_id(entry_id: str) -> str:
+    """Return the unique id of an entry's battery cutoff slider."""
+    return f"{entry_id}_battery_cutoff"
+
+
+class BatteryCutoffNumber(NumberEntity):
+    """
+    The battery level at or below which every balanced appliance goes off.
+
+    A slider on the device, not a setting behind the options: it moves with
+    the season, and moving it must not reload the balancer. The value lives
+    in the config entry, written without a reload.
+    """
+
+    _attr_should_poll = False
+    _attr_has_entity_name = True
+    _attr_translation_key = "battery_cutoff"
+    _attr_icon = "mdi:battery-arrow-down-outline"
+    _attr_native_unit_of_measurement = "%"
+    _attr_native_min_value = BATTERY_CUTOFF_MIN_PERCENT
+    _attr_native_max_value = BATTERY_CUTOFF_MAX_PERCENT
+    _attr_native_step = 1
+    _attr_mode = NumberMode.SLIDER
+
+    def __init__(self, balancer: PowerLoadBalancer) -> None:
+        """Initialize the slider."""
+        self._balancer = balancer
+        self._attr_unique_id = battery_cutoff_unique_id(balancer.entry.entry_id)
+        self._attr_device_info = DeviceInfo(
+            identifiers={(DOMAIN, balancer.entry.entry_id)},
+            name="Power Load Balancer",
+            manufacturer=DEVICE_MANUFACTURER,
+            model=DEVICE_MODEL,
+        )
+
+    @property
+    def native_value(self) -> float:
+        """Return the cutoff in percent."""
+        return self._balancer.battery_cutoff
+
+    async def async_set_native_value(self, value: float) -> None:
+        """Move the cutoff now and keep it for the next start."""
+        self._balancer.set_battery_cutoff(value)
+        self._balancer.persist_setting(
+            CONF_BATTERY_CUTOFF_PERCENT, self._balancer.battery_cutoff
+        )
+        self.async_write_ha_state()
 
 
 class PowerBudgetNumber(NumberEntity):

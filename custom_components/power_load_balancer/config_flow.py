@@ -30,6 +30,7 @@ from homeassistant.const import (
 )
 from homeassistant.core import callback
 from homeassistant.helpers.selector import (
+    BooleanSelector,
     EntitySelector,
     EntitySelectorConfig,
     NumberSelector,
@@ -47,6 +48,10 @@ from homeassistant.util import dt as dt_util
 from .balancing_engine import importance_of, shed_order
 from .const import (
     AMPS_BUDGET_MAX,
+    BATTERY_ARMING_SECONDS,
+    BATTERY_CUTOFF_MAX_PERCENT,
+    BATTERY_CUTOFF_MIN_PERCENT,
+    BATTERY_RESTORE_MARGIN_PERCENT,
     BUDGET_MODE_FIXED,
     BUDGET_MODE_SOURCE,
     BUDGET_MODES,
@@ -57,6 +62,11 @@ from .const import (
     CHANNEL_SERVICE,
     CONF_APPLIANCE,
     CONF_BALANCING_ENABLED,
+    CONF_BATTERY_ARMED,
+    CONF_BATTERY_CUTOFF_PERCENT,
+    CONF_BATTERY_ENTITY,
+    CONF_BATTERY_PROTECTION,
+    CONF_BATTERY_SUPPLY_STATES,
     CONF_BUDGET_MODE,
     CONF_BUDGET_RAISE_DELAY_SECONDS,
     CONF_BUDGET_SOURCE_ENTITY,
@@ -79,6 +89,7 @@ from .const import (
     CONF_SUSTAINED_ENABLED,
     CONF_SUSTAINED_THRESHOLD_PERCENT,
     CONF_VOLTAGE_SENSOR,
+    DEFAULT_BATTERY_CUTOFF_PERCENT,
     DEFAULT_BUDGET_RAISE_DELAY_SECONDS,
     DEFAULT_COOLDOWN_SECONDS,
     DEFAULT_FALLBACK_VOLTAGE,
@@ -493,6 +504,88 @@ def _store_notify_options(
             str(channel) if channel in NOTIFY_CHANNELS else CHANNEL_NONE
         )
     config_data[CONF_NOTIFY_CHANNELS] = channels
+
+
+_ENTITY_OWNED_KEYS = (CONF_BATTERY_CUTOFF_PERCENT, CONF_BATTERY_ARMED)
+"""
+Settings changed from an entity on the device, never from this flow.
+
+A flow left open keeps the copy of the configuration it started with; saving
+must not put an old cutoff back over the one the slider has set since.
+"""
+
+
+def _battery_schema(
+    config_data: dict[str, Any], states: list[str], prefill: dict[str, Any]
+) -> vol.Schema:
+    """
+    Return the battery protection form.
+
+    What carries the house is read from the variable budget's source entity,
+    the one entity that names the supply. Without one there is nothing to
+    offer states of, and the field is left out.
+    """
+    fields: dict[Any, Any] = {
+        vol.Optional(
+            CONF_BATTERY_PROTECTION,
+            default=bool(prefill.get(CONF_BATTERY_PROTECTION, False)),
+        ): BooleanSelector(),
+        vol.Optional(
+            CONF_BATTERY_ENTITY,
+            description={"suggested_value": prefill.get(CONF_BATTERY_ENTITY)},
+        ): EntitySelector(
+            EntitySelectorConfig(domain="sensor", device_class="battery")
+        ),
+    }
+    if config_data.get(CONF_BUDGET_SOURCE_ENTITY):
+        fields[
+            vol.Optional(
+                CONF_BATTERY_SUPPLY_STATES,
+                description={
+                    "suggested_value": _supply_states(prefill),
+                },
+            )
+        ] = SelectSelector(
+            SelectSelectorConfig(
+                options=states,
+                mode=SelectSelectorMode.DROPDOWN,
+                custom_value=True,
+                multiple=True,
+            )
+        )
+    return vol.Schema(fields)
+
+
+def _supply_states(config_data: dict[str, Any]) -> list[str]:
+    """Return the stored supply states as a clean list of names."""
+    stored = config_data.get(CONF_BATTERY_SUPPLY_STATES)
+    if not isinstance(stored, list):
+        return []
+    return [state for state in stored if isinstance(state, str) and state]
+
+
+def _store_battery_options(
+    config_data: dict[str, Any], user_input: dict[str, Any]
+) -> dict[str, str]:
+    """
+    Stage the battery protection page into config data; return its errors.
+
+    A cleared field arrives as a missing key, so a missing sensor or a
+    missing list of states means none. The states are only touched when the
+    form offered them.
+    """
+    enabled = bool(user_input.get(CONF_BATTERY_PROTECTION, False))
+    config_data[CONF_BATTERY_PROTECTION] = enabled
+    entity = user_input.get(CONF_BATTERY_ENTITY)
+    if isinstance(entity, str) and entity:
+        config_data[CONF_BATTERY_ENTITY] = entity
+    else:
+        config_data.pop(CONF_BATTERY_ENTITY, None)
+    if config_data.get(CONF_BUDGET_SOURCE_ENTITY):
+        config_data[CONF_BATTERY_SUPPLY_STATES] = _supply_states(user_input)
+    if enabled and CONF_BATTERY_ENTITY not in config_data:
+        return {CONF_BATTERY_ENTITY: "battery_entity_required"}
+    return {}
 
 
 def _store_sustained_options(
@@ -1104,6 +1197,7 @@ class _BudgetStatesStep:
     hass: HomeAssistant
     _config_data: dict[str, Any]
     _added_source_states: list[str]
+    _supply_states_stale: bool = False
 
     async def _async_return_to_menu(self) -> ConfigFlowResult:
         """Return to the flow's menu once the form is done."""
@@ -1131,6 +1225,11 @@ class _BudgetStatesStep:
                 if entity_id:
                     self._config_data[CONF_BUDGET_SOURCE_MAP] = {}
                     prefill = {}
+                    # The states named as a supply were the old source's too.
+                    # Left in place they would match nothing, and a house on
+                    # the grid would count as running on its battery.
+                    self._config_data.pop(CONF_BATTERY_SUPPLY_STATES, None)
+                self._supply_states_stale = True
                 self._config_data[CONF_BUDGET_SOURCE_ENTITY] = picked
                 self._added_source_states = added = []
                 entity_id = picked
@@ -1465,6 +1564,7 @@ class PowerLoadBalancerOptionsFlow(_BudgetStatesStep, OptionsFlow):
             menu_options=[
                 "edit_main_sensor",
                 "edit_notifications",
+                "battery",
                 "appliances",
                 "finish",
             ],
@@ -1553,11 +1653,17 @@ class PowerLoadBalancerOptionsFlow(_BudgetStatesStep, OptionsFlow):
                     data={**subentry.data, CONF_IMPORTANCE: importance},
                 )
             )
+        data = deepcopy(self._config_data)
+        for key in _ENTITY_OWNED_KEYS:
+            if key in entry.data:
+                data[key] = entry.data[key]
+            else:
+                data.pop(key, None)
         writes.append(
             partial(
                 manager.async_update_entry,
                 entry,
-                data=deepcopy(self._config_data),
+                data=data,
                 options={},
             )
         )
@@ -1591,6 +1697,46 @@ class PowerLoadBalancerOptionsFlow(_BudgetStatesStep, OptionsFlow):
             step_id="edit_notifications",
             data_schema=vol.Schema(_notify_schema_fields(self.hass, prefill)),
             errors=errors,
+        )
+
+    async def async_step_battery(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """
+        Show the battery protection settings.
+
+        Only what is set once lives here: whether the feature exists, which
+        sensor is the battery, and which states mean a supply carries the
+        house. The cutoff and the on/off are entities on the device, since
+        they are what gets changed from day to day.
+        """
+        errors: dict[str, str] = {}
+        prefill = self._config_data
+        if user_input is not None:
+            staged = deepcopy(self._config_data)
+            errors = _store_battery_options(staged, user_input)
+            if not errors:
+                self._config_data = staged
+                return await self.async_step_init()
+            prefill = staged
+
+        source: str | None = self._config_data.get(CONF_BUDGET_SOURCE_ENTITY)
+        states = (
+            await _known_source_states(self.hass, source, _supply_states(prefill))
+            if source
+            else []
+        )
+        return self.async_show_form(
+            step_id="battery",
+            data_schema=_battery_schema(self._config_data, states, prefill),
+            errors=errors,
+            description_placeholders={
+                "margin": str(BATTERY_RESTORE_MARGIN_PERCENT),
+                "dwell": str(BATTERY_ARMING_SECONDS),
+                "default_cutoff": str(DEFAULT_BATTERY_CUTOFF_PERCENT),
+                "min_cutoff": str(BATTERY_CUTOFF_MIN_PERCENT),
+                "max_cutoff": str(BATTERY_CUTOFF_MAX_PERCENT),
+            },
         )
 
     async def async_step_edit_main_sensor(
@@ -1629,7 +1775,17 @@ class PowerLoadBalancerOptionsFlow(_BudgetStatesStep, OptionsFlow):
         )
 
     async def _async_return_to_menu(self) -> ConfigFlowResult:
-        """Return to the menu after the per-state budget form."""
+        """
+        Return to the menu after the per-state budget form.
+
+        By way of the battery page when the budget's source has changed and
+        battery protection is on: which of the new source's states mean a
+        supply has to be chosen again.
+        """
+        if self._supply_states_stale:
+            self._supply_states_stale = False
+            if self._config_data.get(CONF_BATTERY_PROTECTION):
+                return await self.async_step_battery()
         return await self.async_step_init()
 
 

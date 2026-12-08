@@ -171,6 +171,8 @@ RESTORE_SETTLED_FRACTION = 0.5
 # "off" says nothing about who turned it off.
 SHED_STORE_VERSION = 1
 SHED_STORE_SAVE_DELAY_SECONDS = 1
+# Marks a saved shed whose size is the one at the nominal voltage (2.2.2 on).
+SHED_SIZE_BASIS_NOMINAL = "nominal"
 
 
 def shed_store_key(entry_id: str) -> str:
@@ -209,6 +211,34 @@ BUDGET_MODES = (BUDGET_MODE_FIXED, BUDGET_MODE_SOURCE)
 BUDGET_SOURCE_HISTORY_DAYS = 30
 BUDGET_SOURCE_MAX_STATES = 30
 
+# Battery protection. A battery level is an amount of energy, not a load:
+# shedding one appliance does not bring it back, so nothing is stepped
+# through. At or below the cutoff, with no supply carrying the house, every
+# balanced appliance is turned off, and held off until the battery is back
+# above the cutoff by the margin or a supply takes over. The dwell rides out
+# a battery that reports 0 % for one poll; the margin keeps the appliances
+# coming back from pulling the level straight under the cutoff again.
+# The checkbox, the sensor and the supply states are settings. The cutoff and
+# whether protection is armed are entities, changed without a reload.
+CONF_BATTERY_PROTECTION = "battery_protection"
+CONF_BATTERY_ENTITY = "battery_entity"
+CONF_BATTERY_SUPPLY_STATES = "battery_supply_states"
+CONF_BATTERY_CUTOFF_PERCENT = "battery_cutoff_percent"
+CONF_BATTERY_ARMED = "battery_armed"
+DEFAULT_BATTERY_CUTOFF_PERCENT = 20
+BATTERY_CUTOFF_MIN_PERCENT = 5
+BATTERY_CUTOFF_MAX_PERCENT = 95
+BATTERY_RESTORE_MARGIN_PERCENT = 5
+BATTERY_ARMING_SECONDS = 60
+BATTERY_RETRY_MAX_SKIPS = 14
+"""
+The most looks skipped between two tries at an appliance that will not turn off.
+
+It is tried again at the next look, then after 1, 3 and 7 skipped looks, and
+from then on every fifteenth: a device that does not answer is not asked
+every minute of the night, with a problem logged each time.
+"""
+
 # Read-only now: entries saved before delivery became a per-category choice
 # still carry these, and notify_channels.resolve_notify_channels translates
 # them. Nothing writes them any more -- do not offer them in the config flow.
@@ -227,6 +257,9 @@ NOTIFY_PROBLEM = "problem"
 
 # Order matters: it is the order of the rows on the settings page.
 NOTIFY_CATEGORIES = (NOTIFY_SHED, NOTIFY_RESTORE, NOTIFY_BUDGET, NOTIFY_PROBLEM)
+# Written to the event log and the bus like any event, with no channel of its
+# own: for the single lines of something already announced as a whole.
+RECORD_ONLY = "record"
 
 # Where each category is delivered. Chosen per category, because the answer
 # is rarely the same for a shed and for a budget change.

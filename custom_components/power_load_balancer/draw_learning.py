@@ -61,20 +61,34 @@ class DrawLearner:
         """Start with nothing learned."""
         self._samples: dict[str, deque[int]] = {}
 
-    def add(self, entity_id: str, watts: float) -> bool:
+    def add(
+        self, entity_id: str, watts: float, *, as_read: float | None = None
+    ) -> bool:
         """
         Record a reading taken while the appliance may be running.
 
         Returns whether it was kept: standby readings and anything that is not
-        a finite number are not.
+        a finite number are not. Standby is judged on the reading as the
+        sensor gave it (as_read) where the figure to learn was scaled from
+        it: above the nominal voltage the scaled figure is the smaller one,
+        and a small appliance running at 250 V fell under the floor.
         """
-        if not math.isfinite(watts) or watts < LEARN_RUNNING_FLOOR_WATT:
+        judged = watts if as_read is None else as_read
+        if (
+            not math.isfinite(watts)
+            or not math.isfinite(judged)
+            or judged < LEARN_RUNNING_FLOOR_WATT
+        ):
             return False
+        self._keep(entity_id, watts)
+        return True
+
+    def _keep(self, entity_id: str, watts: float) -> None:
+        """Hold one running reading for an appliance."""
         samples = self._samples.setdefault(
             entity_id, deque(maxlen=LEARN_WINDOW_SAMPLES)
         )
         samples.append(round(watts))
-        return True
 
     def learned(self, entity_id: str) -> float:
         """Return the learned draw in watts, or 0 while too little is known."""
@@ -112,8 +126,15 @@ class DrawLearner:
             if not isinstance(entity_id, str) or not isinstance(values, list):
                 continue
             for value in values[-LEARN_WINDOW_SAMPLES:]:
-                if isinstance(value, int | float) and not isinstance(value, bool):
-                    self.add(entity_id, float(value))
+                if (
+                    isinstance(value, int | float)
+                    and not isinstance(value, bool)
+                    and math.isfinite(value)
+                    and value > 0
+                ):
+                    # Saved readings passed the floor when they were taken,
+                    # some of them scaled to below it since.
+                    self._keep(entity_id, float(value))
 
     def diagnostics(self) -> dict[str, Any]:
         """Return what has been learned, for troubleshooting."""
