@@ -66,10 +66,9 @@ Production installs the fork through the Home Assistant Marketplace
 
 ## Current state and open items
 
-- Latest release: **v2.2.1**. `main` holds v2.3.0 (manifest bumped), not yet
-  released; v2.2.2 was never released by itself, so the v2.3.0 notes cover
-  both. Release notes on GitHub carry the per-version history; what follows
-  is the shape of the code now.
+- Latest release: **v2.3.0** (2026-12-08). v2.2.2 was never released by
+  itself, so the v2.3.0 notes cover both. Release notes on GitHub carry the
+  per-version history; what follows is the shape of the code now.
 - **Appliances are config subentries** of type `appliance` (unique id = the
   appliance entity; data = the per-appliance dict plus `balancing_enabled`).
   `async_migrate_entry` 1.3 moved `data["power_sensors"]` into subentries,
