@@ -164,6 +164,12 @@ Production installs the fork through the Home Assistant Marketplace
     margin (5 points) and the dwell (60 s) are constants in `const.py`.
     A reserve-until-morning plan computed from the inverter's figures was
     dropped: no logic shared with the inverter's integration.
+  - The TRIP reason text is read outside this repo. On prod a Home
+    Assistant automation ("Notification - Battery protection room message",
+    since 2026-12-08) watches the "Shed by load balancer" sensors and acts
+    when their `reason` attribute starts with "Battery protection" (built in
+    `power_balancer.py`). Rewording it breaks that automation silently:
+    change the two together.
   - `battery_guard.py` only decides (`BatteryGuard.evaluate` returns TRIP,
     SWEEP, RELEASE or None) and reads nothing. The balancer hands it the
     level (`battery_level`: anything not a number from 0 to 100 is no
