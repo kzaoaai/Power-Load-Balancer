@@ -218,6 +218,13 @@ Production installs the fork through the Home Assistant Marketplace
   - Tests (`tests/test_battery_protection.py`) use a light as the third
     appliance: the balancer's own switches load the real switch services,
     which answer for a made-up switch.
+  - Seen in production (cutoff 20 %, the generator and the grid as supply
+    states): holds that start at the cutoff and end the moment the
+    generator takes over, the trip notification, and budget sheds between
+    holds keeping their own reason text. Not yet seen there, so resting on
+    the tests alone: a hold ended by the level (the battery has climbed to
+    cutoff + 3 on solar before a supply arrived, never to + 5), and a
+    turn-on by hand refused during a hold.
 - Options flow: native menu (main settings, notifications, battery
   protection, appliances and shed order, save). The appliances step is a Markdown table built from
   `shed_order` in `balancing_engine.py`, the ladder's own sort, so it
