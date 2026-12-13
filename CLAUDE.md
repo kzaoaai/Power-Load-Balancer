@@ -66,9 +66,9 @@ Production installs the fork through the Home Assistant Marketplace
 
 ## Current state and open items
 
-- Latest release: **v2.3.0** (2026-12-08). v2.2.2 was never released by
-  itself, so the v2.3.0 notes cover both. v2.4.0 (the 2026-12-13 energy
-  review's fixes) is committed and awaits AA's go-ahead to release. Release
+- Latest release: **v2.4.0** (2026-12-13, the 2026-12-13 energy review's
+  fixes). v2.2.2 was never released by itself, so the v2.3.0 notes cover
+  both. Release
   notes on GitHub carry the per-version history; what follows is the shape
   of the code now.
 - **Appliances are config subentries** of type `appliance` (unique id = the
