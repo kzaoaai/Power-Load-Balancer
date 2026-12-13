@@ -27,7 +27,7 @@
 
 ## Test and lint
 
-- `./scripts/test` runs the suite (324 tests). It needs `.venv` on Python
+- `./scripts/test` runs the suite (325 tests). It needs `.venv` on Python
   3.14, built from `requirements_test.txt` as `AGENTS.md` describes (harness
   0.13.375 = HA 2026.10.4; the 3.12 / HA 2025.1 harness had no subentries).
 - `uvx ruff@<version pinned in requirements.txt> check .` reports 24

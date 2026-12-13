@@ -122,6 +122,7 @@ class ApplianceController:
         # recorded, not notified. Shared by the meter path and the timer.
         self.restore_failed: set[str] = set()
         self._cooldown_doublings: dict[str, int] = {}
+        self._shed_marks: dict[str, tuple[float | None, int]] = {}
         self.learner = DrawLearner()
         self.power_of: Callable[[str], float] = lambda _entity_id: 0.0
         self.meter_paused: Callable[[], bool] = lambda: False
@@ -319,6 +320,10 @@ class ApplianceController:
         the doubling as it is.
         """
         restored_at = self._restored_at.pop(entity_id, None)
+        self._shed_marks[entity_id] = (
+            restored_at,
+            self._cooldown_doublings.get(entity_id, 0),
+        )
         if self.battery_hold:
             return
         if restored_at is None:
@@ -336,6 +341,19 @@ class ApplianceController:
                 self.current_cooldown(entity_id),
             )
         elif on_for >= REPEAT_SHED_RESET_SECONDS:
+            self._cooldown_doublings.pop(entity_id, None)
+
+    def undo_shed_mark(self, entity_id: str) -> None:
+        """Leave the cooldown as it was when a shed's turn-off failed."""
+        mark = self._shed_marks.pop(entity_id, None)
+        if mark is None:
+            return
+        restored_at, doublings = mark
+        if restored_at is not None:
+            self._restored_at[entity_id] = restored_at
+        if doublings:
+            self._cooldown_doublings[entity_id] = doublings
+        else:
             self._cooldown_doublings.pop(entity_id, None)
 
     def reset_cooldown_escalation(self) -> None:
@@ -1287,9 +1305,10 @@ class ApplianceController:
                         )
                         return
 
-                    if self.restore_spacing_remaining() > 0:
+                    if self.shed_in_flight() or self.restore_spacing_remaining() > 0:
                         logger.debug(
-                            "Auto turn-on deferred: another restore is settling",
+                            "Auto turn-on deferred: another restore is "
+                            "settling, or an over-budget shed is landing",
                             entity_id=entity_to_restore,
                         )
                         return
@@ -1425,7 +1444,8 @@ class ApplianceController:
         if not restored:
             self.forget_own_restore(entity_id)
             self.restart_cooldown(entity_id)
-            self.restore_failed.add(entity_id)
+            if self.is_appliance_balanced_off(entity_id):
+                self.restore_failed.add(entity_id)
             return False
         self.restore_failed.discard(entity_id)
         if self.battery_hold:
@@ -1905,6 +1925,7 @@ class ApplianceController:
         self._restores_in_flight.clear()
         self._restored_at.clear()
         self._cooldown_doublings.clear()
+        self._shed_marks.clear()
         self._sheds_in_flight.clear()
         self.restore_failed.clear()
         self._last_restore_at = None

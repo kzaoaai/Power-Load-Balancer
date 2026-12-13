@@ -2668,7 +2668,8 @@ class PowerLoadBalancer:
             # for good; keep holding it and try again after another cooldown.
             controller.forget_own_restore(entity_id)
             controller.restart_cooldown(entity_id)
-            controller.restore_failed.add(entity_id)
+            if controller.is_appliance_balanced_off(entity_id):
+                controller.restore_failed.add(entity_id)
             return False
         controller.restore_failed.discard(entity_id)
         if controller.battery_hold:
@@ -2780,6 +2781,7 @@ class PowerLoadBalancer:
                     entity_id,
                 )
             else:
+                self._appliance_controller.undo_shed_mark(entity_id)
                 self._appliance_controller.remove_from_balanced_off(entity_id)
                 raise
 

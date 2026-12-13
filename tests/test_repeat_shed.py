@@ -84,3 +84,26 @@ async def test_a_budget_rise_keeps_a_compressor_in_its_cooldown(
 
     assert not controller.is_in_cooldown(UPSTAIRS)
     assert controller.is_in_cooldown(DOWNSTAIRS), "the compressor lost its cooldown"
+
+
+async def test_a_failed_shed_leaves_the_cooldown_as_it_was(
+    hass, world, clock, setup_balancer
+):
+    """A turn-off that raised is no shed: the retry must judge it the same."""
+    entry = await setup_balancer()
+    controller = balancer_of(hass, entry)._appliance_controller
+    controller.mark_appliance_balanced_off(UPSTAIRS, "test shed")
+    await _cycle(controller, clock, 100)
+    assert controller.current_cooldown(UPSTAIRS) == 360
+
+    controller.remove_from_balanced_off(UPSTAIRS)
+    controller.note_restore_settling(UPSTAIRS, 2000)
+    await clock.advance(50)
+    controller.mark_appliance_balanced_off(UPSTAIRS, "failed shed")
+    controller.undo_shed_mark(UPSTAIRS)
+    controller.remove_from_balanced_off(UPSTAIRS)
+    assert controller.current_cooldown(UPSTAIRS) == 360
+
+    await clock.advance(30)
+    controller.mark_appliance_balanced_off(UPSTAIRS, "retry")
+    assert controller.current_cooldown(UPSTAIRS) == 720, "the retry lost the doubling"
