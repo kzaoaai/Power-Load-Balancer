@@ -833,7 +833,7 @@ class PowerLoadBalancer:
         elif outcome == RELEASE:
             self._battery_release(level, rebalance=rebalance)
 
-        wait = guard.seconds_to_trip(now)
+        wait = guard.seconds_to_next_look(now)
         if wait is not None:
             # Turning an appliance off changes its state, which runs this
             # again from inside the trip above and may have left a timer.

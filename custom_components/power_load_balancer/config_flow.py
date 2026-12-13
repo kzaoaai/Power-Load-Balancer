@@ -1225,10 +1225,11 @@ class _BudgetStatesStep:
                 if entity_id:
                     self._config_data[CONF_BUDGET_SOURCE_MAP] = {}
                     prefill = {}
-                    # The states named as a supply were the old source's too.
-                    # Left in place they would match nothing, and a house on
-                    # the grid would count as running on its battery.
-                    self._config_data.pop(CONF_BATTERY_SUPPLY_STATES, None)
+                # The states named as a supply were the old source's too, also
+                # after a round trip through Fixed, which clears the source but
+                # keeps the map. Left in place they would match nothing, and a
+                # house on the grid would count as running on its battery.
+                self._config_data.pop(CONF_BATTERY_SUPPLY_STATES, None)
                 self._supply_states_stale = True
                 self._config_data[CONF_BUDGET_SOURCE_ENTITY] = picked
                 self._added_source_states = added = []

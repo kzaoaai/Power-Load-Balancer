@@ -75,6 +75,7 @@ class BatteryGuard:
         self.held = False
         self.released_by: str | None = None
         self._low_since: float | None = None
+        self._supply_since: float | None = None
 
     @property
     def restore_level(self) -> float:
@@ -93,11 +94,19 @@ class BatteryGuard:
 
         SWEEP is every further dwell a held house spends at or below the
         cutoff: time to look for an appliance that is on all the same.
+
+        A held house is given back to a supply only once the supply has been
+        seen for the whole dwell, as a trip waits for the cutoff: one reading
+        of a supply was as often a flip of the source, and the appliances
+        came back onto a battery still carrying the house.
         """
         if not self.armed:
             return self._release(RELEASED_BY_SWITCH)
         if supply:
-            return self._release(RELEASED_BY_SUPPLY)
+            if self.held and level is not None and level >= self.restore_level:
+                return self._release(RELEASED_BY_LEVEL)
+            return self._supply_seen(now)
+        self._supply_since = None
         if level is None:
             self._low_since = None
             return None
@@ -126,6 +135,17 @@ class BatteryGuard:
         self.released_by = None
         return TRIP
 
+    def _supply_seen(self, now: float) -> str | None:
+        """Count a supply toward the release of a hold; nothing trips meanwhile."""
+        if not self.held:
+            return self._release(RELEASED_BY_SUPPLY)
+        self._low_since = None
+        if self._supply_since is None:
+            self._supply_since = now
+        if now - self._supply_since < BATTERY_ARMING_SECONDS:
+            return None
+        return self._release(RELEASED_BY_SUPPLY)
+
     def stand_down(self) -> bool:
         """
         Stop holding and forget any dwell; return whether it was holding.
@@ -137,6 +157,7 @@ class BatteryGuard:
     def _release(self, by: str) -> str | None:
         """Stop holding, if holding; a dwell under way is dropped."""
         self._low_since = None
+        self._supply_since = None
         if not self.held:
             return None
         self.held = False
@@ -149,6 +170,15 @@ class BatteryGuard:
             return None
         return max(BATTERY_ARMING_SECONDS - (now - self._low_since), 0.0)
 
+    def seconds_to_next_look(self, now: float) -> float | None:
+        """Return how long until a trip or a supply's release is due, if any."""
+        waits = [
+            BATTERY_ARMING_SECONDS - (now - since)
+            for since in (self._low_since, self._supply_since)
+            if since is not None
+        ]
+        return max(min(waits), 0.0) if waits else None
+
     def snapshot(self, now: float) -> dict[str, Any]:
         """Return the guard's state for diagnostics."""
         return {
@@ -159,5 +189,10 @@ class BatteryGuard:
             "released_by": self.released_by,
             "low_for_seconds": (
                 round(now - self._low_since) if self._low_since is not None else None
+            ),
+            "supply_for_seconds": (
+                round(now - self._supply_since)
+                if self._supply_since is not None
+                else None
             ),
         }

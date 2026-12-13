@@ -239,7 +239,12 @@ def test_the_guard_releases_for_a_supply_and_for_the_switch() -> None:
     guard = BatteryGuard(cutoff=20)
     guard.evaluate(10, supply=False, now=0)
     guard.evaluate(10, supply=False, now=60)
-    assert guard.evaluate(10, supply=True, now=61) == RELEASE
+    assert guard.evaluate(10, supply=True, now=61) is None, "one reading released it"
+    assert guard.seconds_to_next_look(61) == 60
+    assert guard.evaluate(10, supply=False, now=70) is None
+    assert guard.evaluate(10, supply=True, now=80) is None
+    assert guard.evaluate(10, supply=True, now=139) is None, "a flip kept its dwell"
+    assert guard.evaluate(10, supply=True, now=140) == RELEASE
     assert guard.released_by == RELEASED_BY_SUPPLY
 
     guard.evaluate(10, supply=False, now=100)
@@ -730,20 +735,32 @@ async def test_they_come_back_once_the_battery_is_above_the_margin(
     assert _turned_on(world) == [PANEL, UPSTAIRS], _turned_on(world)
 
 
-async def test_they_come_back_at_once_when_a_supply_takes_over(
+async def test_they_come_back_once_a_supply_has_held(
     hass, world, clock, setup_balancer
 ):
-    """With no reading from the meter or the battery in between."""
+    """
+    A supply must be seen for the dwell, as the cutoff is before a trip.
+
+    One reading of a supply was as often a flip of the source; the
+    appliances came back onto a battery still carrying the house, and the
+    guard tripped again a minute later (x-6, decision 5).
+    """
     entry = await _protected(hass, world, setup_balancer)
     await _tripped(hass, world, clock, level=12)
     await clock.advance(600)
 
     await _supply(hass, "Generator")
-    assert _turned_on(world) == [PANEL], _turned_on(world)
-    assert _protection(hass, entry)["released_by"] == "supply"
+    await hold(hass, 1000, 30, clock)
+    await _supply(hass, "Battery")
+    await hold(hass, 1000, 60, clock)
+    assert _turned_on(world) == [], "a flip of the source ended the hold"
 
-    await hold(hass, 1000, 200, clock)
-    assert _turned_on(world) == [PANEL, UPSTAIRS], _turned_on(world)
+    await _supply(hass, "Generator")
+    await hold(hass, 1000, 50, clock)
+    assert _turned_on(world) == [], _turned_on(world)
+    await hold(hass, 1000, 20, clock)
+    assert _turned_on(world)[0] == PANEL, _turned_on(world)
+    assert _protection(hass, entry)["released_by"] == "supply"
 
 
 async def test_after_coming_back_a_new_low_turns_them_off_again(
@@ -1215,6 +1232,53 @@ async def test_saving_the_options_keeps_what_the_entities_set_meanwhile(
     assert entry.data["battery_armed"] is False
     assert float(hass.states.get(CUTOFF).state) == 35
     assert hass.states.get(SWITCH).state == "off"
+
+
+async def test_a_source_picked_after_fixed_asks_for_its_supply_states_again(
+    hass, world, setup_balancer
+):
+    """
+    Variable on one source, then Fixed, then Variable on another (plb-85).
+
+    Fixed clears the source and keeps the budgets, so the change of source
+    came from no source at all, and the old source's supply states stayed.
+    """
+    other = "select.other_supply"
+    hass.states.async_set(other, "Grid", {"options": ["Grid", "Island"]})
+    entry = await _protected(hass, world, setup_balancer)
+    main = {
+        "main_power_sensor": MAIN_SENSOR,
+        "power_budget_watt": BUDGET,
+        "cooldown_seconds": 120,
+    }
+
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], {"next_step_id": "edit_main_sensor"}
+    )
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], {**main, "budget_mode": "fixed"}
+    )
+    await _save(hass, result)
+    assert "budget_source_entity" not in entry.data
+
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], {"next_step_id": "edit_main_sensor"}
+    )
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], {**main, "budget_mode": "source"}
+    )
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], {"budget_source_entity": other}
+    )
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], {"budget_source_entity": other, "Grid": 8000}
+    )
+    assert result["step_id"] == "battery", "went back to the menu with stale states"
+    schema = result["data_schema"].schema
+    suggested = {str(k): (k.description or {}).get("suggested_value") for k in schema}
+    assert suggested["battery_supply_states"] == []
 
 
 async def test_a_new_budget_source_asks_for_its_supply_states_again(
