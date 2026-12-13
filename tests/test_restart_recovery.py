@@ -257,3 +257,38 @@ async def test_removing_the_entry_deletes_its_shed_record(
     await hass.config_entries.async_remove(entry.entry_id)
     await hass.async_block_till_done()
     assert key not in hass_storage
+
+
+async def test_the_enabled_switch_is_kept_in_the_entry(
+    hass, world, setup_balancer, monkeypatch
+):
+    """
+    A hard stop soon after switching it back on must not start it disabled.
+
+    Kept only as the switch's restored state, which is written every 15
+    minutes, a crash in between brought the balancer back off (plb-84).
+    """
+    from homeassistant.core import State  # noqa: PLC0415
+
+    from custom_components.power_load_balancer import switch  # noqa: PLC0415
+
+    entry = await setup_balancer()
+    enabled = "switch.power_load_balancer_enabled"
+    await hass.services.async_call(
+        "switch", "turn_off", {"entity_id": enabled}, blocking=True
+    )
+    assert entry.data["balancer_enabled"] is False
+    await hass.services.async_call(
+        "switch", "turn_on", {"entity_id": enabled}, blocking=True
+    )
+    assert entry.data["balancer_enabled"] is True
+
+    async def _stale(_self):
+        return State(enabled, "off")
+
+    monkeypatch.setattr(
+        switch.PowerLoadBalancerEnabledSwitch, "async_get_last_state", _stale
+    )
+    await _restart(hass, entry)
+
+    assert balancer_of(hass, entry).enabled, "a stale restored state disabled it"

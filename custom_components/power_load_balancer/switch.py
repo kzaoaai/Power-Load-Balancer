@@ -11,6 +11,7 @@ from homeassistant.helpers.restore_state import RestoreEntity
 
 from .appliance_entities import ApplianceEntity, add_appliance_entities
 from .const import (
+    CONF_BALANCER_ENABLED,
     CONF_BALANCING_ENABLED,
     CONF_BATTERY_ARMED,
     DEVICE_MANUFACTURER,
@@ -164,10 +165,20 @@ class PowerLoadBalancerEnabledSwitch(SwitchEntity, RestoreEntity):
         self._attr_unique_id = f"{self._balancer.entry.entry_id}_enabled"
 
     async def async_added_to_hass(self) -> None:
-        """Restore the previous enabled state across restarts."""
+        """
+        Restore the previous enabled state across restarts.
+
+        The entry holds it since 2.4; the restored state stands in only for
+        an entry that has not saved it yet.
+        """
         await super().async_added_to_hass()
-        last_state = await self.async_get_last_state()
-        if last_state is not None and last_state.state == "off":
+        stored = self._balancer.entry.data.get(CONF_BALANCER_ENABLED)
+        if isinstance(stored, bool):
+            enabled = stored
+        else:
+            last_state = await self.async_get_last_state()
+            enabled = last_state is None or last_state.state != "off"
+        if not enabled:
             self._balancer.set_enabled(False)
             self.async_write_ha_state()
 
@@ -191,9 +202,11 @@ class PowerLoadBalancerEnabledSwitch(SwitchEntity, RestoreEntity):
     async def async_turn_on(self, **kwargs: Any) -> None:
         """Enable power load balancing."""
         self._balancer.set_enabled(True)
+        self._balancer.persist_setting(CONF_BALANCER_ENABLED, value=True)
         self.async_write_ha_state()
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         """Disable power load balancing and restore all balanced-off appliances."""
         await self._balancer.async_disable_and_restore()
+        self._balancer.persist_setting(CONF_BALANCER_ENABLED, value=False)
         self.async_write_ha_state()

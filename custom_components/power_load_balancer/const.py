@@ -241,6 +241,10 @@ CONF_BATTERY_ENTITY = "battery_entity"
 CONF_BATTERY_SUPPLY_STATES = "battery_supply_states"
 CONF_BATTERY_CUTOFF_PERCENT = "battery_cutoff_percent"
 CONF_BATTERY_ARMED = "battery_armed"
+# The balancer's Enabled switch, kept in the entry like the two above. Kept
+# only as the switch's restored state, a hard stop within 15 minutes of
+# switching it back on brought the balancer back disabled.
+CONF_BALANCER_ENABLED = "balancer_enabled"
 DEFAULT_BATTERY_CUTOFF_PERCENT = 20
 BATTERY_CUTOFF_MIN_PERCENT = 5
 BATTERY_CUTOFF_MAX_PERCENT = 95

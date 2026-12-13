@@ -61,6 +61,7 @@ from .const import (
     CHANNEL_NONE,
     CHANNEL_SERVICE,
     CONF_APPLIANCE,
+    CONF_BALANCER_ENABLED,
     CONF_BALANCING_ENABLED,
     CONF_BATTERY_ARMED,
     CONF_BATTERY_CUTOFF_PERCENT,
@@ -506,7 +507,11 @@ def _store_notify_options(
     config_data[CONF_NOTIFY_CHANNELS] = channels
 
 
-_ENTITY_OWNED_KEYS = (CONF_BATTERY_CUTOFF_PERCENT, CONF_BATTERY_ARMED)
+_ENTITY_OWNED_KEYS = (
+    CONF_BATTERY_CUTOFF_PERCENT,
+    CONF_BATTERY_ARMED,
+    CONF_BALANCER_ENABLED,
+)
 """
 Settings changed from an entity on the device, never from this flow.
 
