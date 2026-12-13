@@ -96,6 +96,82 @@ async def test_an_unmapped_state_keeps_the_budget(hass, world, setup_balancer):
     assert balancer_of(hass, entry).power_budget == 4400
 
 
+async def test_a_flip_between_supplies_with_one_budget_keeps_the_raise(
+    hass, world, setup_balancer
+):
+    """
+    Battery and Solar share a budget; a flip between them is no new supply.
+
+    The wait restarted on every flip, so while they flipped faster than the
+    raise delay the budget stayed on the generator's (x-2).
+    """
+    entry = await _setup(hass, setup_balancer, "Generator")
+    balancer = balancer_of(hass, entry)
+    start = dt_util.utcnow()
+
+    hass.states.async_set(SOURCE, "Solar")
+    await hass.async_block_till_done()
+    async_fire_time_changed(hass, start + timedelta(seconds=40))
+    await hass.async_block_till_done()
+    pending = balancer._budget_raise_unsub
+    hass.states.async_set(SOURCE, "Battery")
+    await hass.async_block_till_done()
+    assert balancer._budget_raise_unsub is pending, "the wait started again"
+    async_fire_time_changed(hass, start + timedelta(seconds=61))
+    await hass.async_block_till_done()
+
+    assert balancer.power_budget == 8000, "the flip restarted the raise delay"
+
+
+async def _restart(hass, entry) -> None:
+    await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+    await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+
+async def test_a_restart_with_the_source_unknown_keeps_the_supply_in_force(
+    hass, world, setup_balancer
+):
+    """
+    Until the source reports, the budget is the one last in force (plb-1).
+
+    It used to be the stored figure, whatever was last typed; the source
+    reads unknown after a restart until its integration has seen the supply.
+    """
+    entry = await _setup(hass, setup_balancer, "Generator")
+    hass.states.async_set(SOURCE, "unknown")
+    await _restart(hass, entry)
+    balancer = balancer_of(hass, entry)
+    assert balancer.power_budget == 4400
+    assert _budget(hass) == 4400
+
+    hass.states.async_set(SOURCE, "Utility")
+    await hass.async_block_till_done()
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=61))
+    await hass.async_block_till_done()
+    assert balancer.power_budget == 8200
+
+    hass.states.async_set(SOURCE, "unavailable")
+    await _restart(hass, entry)
+    assert balancer_of(hass, entry).power_budget == 8200, (
+        "a raise that landed was not the budget the restart started on"
+    )
+
+
+async def test_a_raise_still_waiting_is_not_what_a_restart_starts_on(
+    hass, world, setup_balancer
+):
+    """The budget in force is saved, not the one a pending raise would set."""
+    entry = await _setup(hass, setup_balancer, "Generator")
+    hass.states.async_set(SOURCE, "Utility")
+    await hass.async_block_till_done()
+    hass.states.async_set(SOURCE, "unknown")
+    await _restart(hass, entry)
+
+    assert balancer_of(hass, entry).power_budget == 4400
+
+
 async def _main_form(hass, entry):
     result = await hass.config_entries.options.async_init(entry.entry_id)
     return await hass.config_entries.options.async_configure(

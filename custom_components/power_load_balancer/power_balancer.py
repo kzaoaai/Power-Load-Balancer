@@ -272,6 +272,7 @@ class PowerLoadBalancer:
         )
         self._budget_source_unsub: Callable[[], None] | None = None
         self._budget_raise_unsub: Callable[[], None] | None = None
+        self._budget_raise_target: float | None = None
         self._battery_entity: str | None = (
             config_data.get(CONF_BATTERY_ENTITY) or None
             if config_data.get(CONF_BATTERY_PROTECTION)
@@ -390,18 +391,59 @@ class PowerLoadBalancer:
             }
         )
         self._clear_issues_of_unbalanced_appliances()
-        self._adopt_appliances_already_shed()
-        appliances = saved.get("appliances") if isinstance(saved, dict) else None
-        self._adopt_saved_sheds(appliances if isinstance(appliances, dict) else {})
-        held = saved.get("battery_hold") if isinstance(saved, dict) else None
+        if not isinstance(saved, dict):
+            saved = {}
+        held = saved.get("battery_hold")
         if self._battery_guard is not None and isinstance(held, str) and held:
             # Held for the battery before the restart. Between the cutoff and
             # the level that ends the hold, nothing else says so, and the
             # appliances would come back to drain it to the cutoff once more.
+            # Set before the adoptions below: each queues a save of the record
+            # as it stands, and one taken before the hold wrote it back empty.
             self._battery_guard.held = True
             self._appliance_controller.battery_hold = held
+        source_target = self._saved_source_budget(saved.get("budget_source"))
+        self._adopt_appliances_already_shed()
+        appliances = saved.get("appliances")
+        self._adopt_saved_sheds(appliances if isinstance(appliances, dict) else {})
+        if source_target is not None:
+            # After the adoptions, as a source reading after a start always
+            # was: what was adopted keeps its cooldown when the budget rises.
+            self.set_power_budget(source_target)
 
         _LOGGER.debug("PowerLoadBalancer setup complete.")
+
+    def _saved_source_budget(self, record: object) -> float | None:
+        """
+        Return the budget of the supply last in force before the restart.
+
+        The source entity reads unknown after a restart until its integration
+        has seen the supply, and the budget used to stay on the stored figure
+        meanwhile: whatever was last typed, which no supply may have. The
+        lowest budget instead would shed on every restart made on the
+        utility. The record is kept in the controller from here on, so a save
+        made before the source reports does not drop it.
+        """
+        if not self._budget_source_entity or not isinstance(record, dict):
+            return None
+        state = record.get("state")
+        if record.get("entity_id") != self._budget_source_entity or not isinstance(
+            state, str
+        ):
+            return None
+        target = self._budget_source_map.get(state)
+        if target is None:
+            return None
+        self._appliance_controller.budget_source = {
+            "entity_id": self._budget_source_entity,
+            "state": state,
+        }
+        _LOGGER.info(
+            "Starting on the budget of %s, the supply last in force, until %s reports",
+            state,
+            self._budget_source_entity,
+        )
+        return target
 
     def _adopt_appliances_already_shed(self) -> None:
         """
@@ -578,16 +620,27 @@ class PowerLoadBalancer:
 
     def _cancel_budget_raise(self) -> None:
         """Drop a pending budget rise, if any."""
+        self._budget_raise_target = None
         if self._budget_raise_unsub is not None:
             self._budget_raise_unsub()
             self._budget_raise_unsub = None
+
+    def _note_source_in_force(self, source_state: str) -> None:
+        """Save the supply whose budget is in force, for the next start."""
+        if self._budget_source_entity:
+            self._appliance_controller.set_budget_source(
+                self._budget_source_entity, source_state
+            )
 
     def _apply_source_budget(self, source_state: str, *, immediate: bool) -> None:
         """
         Set the budget for a supply, lowering at once and raising after a wait.
 
         A state the map does not name (unknown, unavailable, a supply nobody
-        configured) leaves the budget as it is rather than guessing.
+        configured) leaves the budget as it is rather than guessing. A raise
+        already pending to the same budget keeps its timer: Battery and Solar
+        share one budget, and a flip between them restarted the wait each
+        time, so the raise never landed while they flipped.
         """
         target = self._budget_source_map.get(source_state)
         if target is None:
@@ -600,11 +653,16 @@ class PowerLoadBalancer:
 
         if target == self._power_budget:
             self._cancel_budget_raise()
+            self._note_source_in_force(source_state)
             return
 
         if immediate or target < self._power_budget or self._budget_raise_delay <= 0:
             self._cancel_budget_raise()
             self.set_power_budget(target)
+            self._note_source_in_force(source_state)
+            return
+
+        if self._budget_raise_unsub is not None and self._budget_raise_target == target:
             return
 
         self._cancel_budget_raise()
@@ -612,11 +670,14 @@ class PowerLoadBalancer:
         @callback
         def _raise(_now: Any) -> None:
             self._budget_raise_unsub = None
+            self._budget_raise_target = None
             self.set_power_budget(target)
+            self._note_source_in_force(source_state)
 
         self._budget_raise_unsub = async_call_later(
             self.hass, self._budget_raise_delay, _raise
         )
+        self._budget_raise_target = target
 
     def register_budget_entity(self, entity: Any) -> None:
         """Register the budget number entity so it shows source-driven changes."""
@@ -1426,6 +1487,8 @@ class PowerLoadBalancer:
             category=NOTIFY_BUDGET,
         )
 
+        if budget > old_budget:
+            self._appliance_controller.reset_cooldown_escalation()
         if budget < old_budget:
             self._budget_lowered_at = monotonic()
         elif self._budget_lowered_at is not None:
@@ -2241,7 +2304,7 @@ class PowerLoadBalancer:
         controller = self._appliance_controller
         info = controller.get_shed_info(entity_id) or {}
         age = controller.get_balanced_off_age(entity_id)
-        cooldown = controller.get_cooldown_for_appliance(entity_id)
+        cooldown = controller.current_cooldown(entity_id)
         remaining = cooldown - age if age is not None else cooldown
         expected = controller.get_expected_power_restoration(entity_id, at_nominal=True)
         if expected <= 0:

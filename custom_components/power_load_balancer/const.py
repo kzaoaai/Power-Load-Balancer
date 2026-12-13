@@ -165,6 +165,15 @@ RESTORE_SETTLE_SECONDS = 150
 # share of what it was expected to draw.
 RESTORE_SETTLED_FRACTION = 0.5
 
+# An appliance shed again within this long of its own restore doubles its
+# cooldown, up to the cap; one that stayed on this long when it is shed again,
+# or a rise of the budget, ends the doubling. A tank that fit at restore time
+# and not two minutes later was otherwise shed and restored every 5-6 minutes
+# for as long as that lasted, a relay operation and a 2 kW step each round.
+REPEAT_SHED_WINDOW_SECONDS = 300
+REPEAT_SHED_RESET_SECONDS = 600
+REPEAT_SHED_COOLDOWN_CAP_SECONDS = 1800
+
 # What the balancer has shed, and the modes it must give back, survive a
 # restart or a reload of the entry in this store. Without it a climate or a
 # switch shed just before either stayed off: unlike a managed shed, plain

@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING
 import pytest
 import voluptuous as vol
 from homeassistant.config_entries import ConfigEntryState
+from homeassistant.const import EVENT_HOMEASSISTANT_FINAL_WRITE
 from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
@@ -36,6 +37,7 @@ from custom_components.power_load_balancer.battery_guard import (
     battery_level,
     clamp_cutoff,
 )
+from custom_components.power_load_balancer.const import shed_store_key
 from custom_components.power_load_balancer.diagnostics import (
     async_get_config_entry_diagnostics,
 )
@@ -957,6 +959,30 @@ async def test_a_hold_survives_a_restart(hass, world, clock, setup_balancer):
     await _level(hass, 25)
     await hold(hass, 1000, 60, clock)
     assert PANEL in _turned_on(world), _turned_on(world)
+
+
+async def test_setup_does_not_save_the_hold_back_as_empty(
+    hass, hass_storage, world, clock, setup_balancer
+):
+    """
+    Adopting the saved sheds queues a save; it must carry the hold (plb-27).
+
+    The hold was set after the adoptions, so the save they queued wrote the
+    record back with no hold, and a second hard stop lost it.
+    """
+    entry = await _protected(hass, world, setup_balancer)
+    await _tripped(hass, world, clock)
+    await _level(hass, 22)
+    # Not back yet after the restart: nothing else then saves the hold.
+    await _level(hass, "unavailable")
+    await _restart(hass, entry)
+    # A stop with no unload, as Home Assistant's own: the pending write runs.
+    hass.bus.async_fire(EVENT_HOMEASSISTANT_FINAL_WRITE)
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+    saved = hass_storage[shed_store_key(entry.entry_id)]["data"]
+    assert saved["battery_hold"], saved
+    assert PANEL in saved["appliances"], saved
 
 
 async def test_a_restart_with_the_feature_gone_drops_the_hold(

@@ -28,6 +28,7 @@ from .const import (
     DEFAULT_NOMINAL_POWER_WATT,
     DOMAIN,
     ISSUE_TRANSLATION_KEY_DEVICE_UNAVAILABLE,
+    LOAD_CONSTANT_POWER,
     LOAD_TYPES,
     NON_BINARY_ACTIVE_STATE_DOMAINS,
     NOTIFY_PROBLEM,
@@ -37,6 +38,9 @@ from .const import (
     POWER_DRAW_FIXED,
     POWER_DRAW_LEARN,
     POWER_DRAW_RATED,
+    REPEAT_SHED_COOLDOWN_CAP_SECONDS,
+    REPEAT_SHED_RESET_SECONDS,
+    REPEAT_SHED_WINDOW_SECONDS,
     RESTORE_MARGIN_FRACTION,
     RESTORE_SETTLE_SECONDS,
     RESTORE_SETTLED_FRACTION,
@@ -110,6 +114,8 @@ class ApplianceController:
         self._own_restores: dict[str, float] = {}
         self._settling: dict[str, dict[str, float]] = {}
         self._restores_in_flight: dict[str, float] = {}
+        self._restored_at: dict[str, float] = {}
+        self._cooldown_doublings: dict[str, int] = {}
         self.learner = DrawLearner()
         self.power_of: Callable[[str], float] = lambda _entity_id: 0.0
         self.meter_paused: Callable[[], bool] = lambda: False
@@ -118,6 +124,9 @@ class ApplianceController:
         # path or the cooldown timer, and it is saved with the sheds: the
         # appliances it holds are the ones a restart must not hand back.
         self.battery_hold: str | None = None
+        # The supply whose budget was last in force, saved with the sheds so
+        # a restart starts on its budget while the source reads unknown.
+        self.budget_source: dict[str, str] | None = None
         self.units = UnitModel()
         self._last_restore_at: float | None = None
         self._store: Store[dict[str, Any]] | None = None
@@ -129,6 +138,14 @@ class ApplianceController:
         self.battery_hold = reason
         self._schedule_save()
 
+    def set_budget_source(self, entity_id: str, state: str) -> None:
+        """Remember the supply whose budget is in force now."""
+        source = {"entity_id": entity_id, "state": state}
+        if source == self.budget_source:
+            return
+        self.budget_source = source
+        self._schedule_save()
+
     def attach_store(self, store: Store[dict[str, Any]]) -> None:
         """Persist the shed bookkeeping to this store from now on."""
         self._store = store
@@ -137,6 +154,7 @@ class ApplianceController:
         """Return what must survive a restart for every appliance held off."""
         return {
             "battery_hold": self.battery_hold,
+            "budget_source": self.budget_source,
             "appliances": {
                 entity_id: {
                     "reason": info.get("reason"),
@@ -278,6 +296,7 @@ class ApplianceController:
             reason: Reason for turning off the appliance.
 
         """
+        self._escalate_cooldown(entity_id)
         self._balanced_off_appliances[entity_id] = {
             "timestamp": monotonic(),
             "reason": reason or "Turned off by Power Load Balancer",
@@ -285,6 +304,41 @@ class ApplianceController:
         }
         self._settling.pop(entity_id, None)
         self._schedule_save()
+
+    def _escalate_cooldown(self, entity_id: str) -> None:
+        """
+        Double the cooldown of an appliance shed again soon after its restore.
+
+        A battery trip is no sign of a restore that did not fit, so it leaves
+        the doubling as it is.
+        """
+        restored_at = self._restored_at.pop(entity_id, None)
+        if restored_at is None or self.battery_hold:
+            return
+        on_for = monotonic() - restored_at
+        if on_for < REPEAT_SHED_WINDOW_SECONDS:
+            doublings = self._cooldown_doublings.get(entity_id, 0) + 1
+            self._cooldown_doublings[entity_id] = doublings
+            _LOGGER.info(
+                "%s shed again %s s after its restore; its cooldown is now %s s",
+                entity_id,
+                round(on_for),
+                self.current_cooldown(entity_id),
+            )
+        elif on_for >= REPEAT_SHED_RESET_SECONDS:
+            self._cooldown_doublings.pop(entity_id, None)
+
+    def reset_cooldown_escalation(self) -> None:
+        """End every doubled cooldown: the budget rose, so the room did too."""
+        self._cooldown_doublings.clear()
+
+    def current_cooldown(self, entity_id: str) -> int:
+        """Return the cooldown in force for an appliance, doubled or not."""
+        base = self.get_cooldown_for_appliance(entity_id)
+        doublings = self._cooldown_doublings.get(entity_id, 0)
+        if not doublings:
+            return base
+        return max(base, min(base * 2**doublings, REPEAT_SHED_COOLDOWN_CAP_SECONDS))
 
     def get_shed_info(self, entity_id: str) -> dict[str, Any] | None:
         """Return why and when an appliance was shed, if it is held off."""
@@ -317,6 +371,7 @@ class ApplianceController:
         """
         now = monotonic()
         self._last_restore_at = now
+        self._restored_at[entity_id] = now
         self._settling[entity_id] = {
             "watts": max(float(expected_power), 0.0),
             "since": now,
@@ -374,14 +429,17 @@ class ApplianceController:
         """
         End the cooldown of every appliance shed at or after a moment.
 
-        Returns the appliances released from their cooldown.
+        A constant-power load (a compressor) keeps its cooldown: the cooldown
+        is there to protect it, and an AC shed for sustained load came back
+        a second later when the budget rose. Returns the appliances released
+        from their cooldown.
         """
         released = []
         for entity_id, info in self._balanced_off_appliances.items():
+            if self.get_load_type(entity_id) == LOAD_CONSTANT_POWER:
+                continue
             if info.get("timestamp", 0) >= since:
-                info["timestamp"] = (
-                    monotonic() - self.get_cooldown_for_appliance(entity_id) - 1
-                )
+                info["timestamp"] = monotonic() - self.current_cooldown(entity_id) - 1
                 released.append(entity_id)
         return released
 
@@ -1061,7 +1119,7 @@ class ApplianceController:
 
         off_info = self._balanced_off_appliances[entity_id]
         off_time = off_info.get("timestamp", 0)
-        cooldown = self.get_cooldown_for_appliance(entity_id)
+        cooldown = self.current_cooldown(entity_id)
         elapsed = monotonic() - off_time
 
         if elapsed < cooldown:
@@ -1097,7 +1155,7 @@ class ApplianceController:
         logger = ContextLogger(_LOGGER, "auto_turn_on").new_operation("schedule")
 
         try:
-            cooldown_seconds = self.get_cooldown_for_appliance(entity_id)
+            cooldown_seconds = self.current_cooldown(entity_id)
 
             logger.debug(
                 "Scheduling auto turn-on for appliance",
@@ -1750,6 +1808,8 @@ class ApplianceController:
         self._own_restores.clear()
         self._settling.clear()
         self._restores_in_flight.clear()
+        self._restored_at.clear()
+        self._cooldown_doublings.clear()
         self._last_restore_at = None
         self.battery_hold = None
 
