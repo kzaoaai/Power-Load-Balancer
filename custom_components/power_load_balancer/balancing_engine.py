@@ -310,7 +310,9 @@ class BalancingEngine:
                 appliance already reports itself shed.
             get_sensor_power_for_appliance_callback: Callback to get sensor
                 power for appliance.
-            reduce_estimated_power_callback: Callback to reduce estimated power.
+            reduce_estimated_power_callback: Callback taking an appliance and
+                the drop its shed should bring, held off the house total
+                until the meter shows it; a drop of 0 forgets it.
             is_appliance_balanced_off_callback: Callback to check if appliance
                 is balanced off.
             turn_off_appliance_callback: Callback to turn off an appliance.
@@ -345,7 +347,9 @@ class BalancingEngine:
             optimistic_reduction = 0.0
             if expected_power_reduction > 0:
                 optimistic_reduction = expected_power_reduction
-                reduce_estimated_power_callback(optimistic_reduction)
+                reduce_estimated_power_callback(
+                    appliance_entity_id, optimistic_reduction
+                )
                 _LOGGER.debug(
                     "Optimistically reduced estimated power by %s W for %s",
                     optimistic_reduction,
@@ -373,7 +377,7 @@ class BalancingEngine:
                     )
                 except Exception:
                     if reduced_power > 0:
-                        reduce_estimated_power_callback(-reduced_power)
+                        reduce_estimated_power_callback(inner_appliance_id, 0.0)
                         _LOGGER.debug(
                             "Restored estimated power by %s W for %s after "
                             "turn-off failure",

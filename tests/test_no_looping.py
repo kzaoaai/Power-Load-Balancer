@@ -226,3 +226,36 @@ async def test_main_sensor_dropout_does_not_shed_on_stale_data(
     assert world.of(UPSTAIRS) == [], "shed against a stale reading"
     snapshot = balancer_of(hass, entry).get_diagnostics_snapshot()
     assert snapshot["sustained_shedding"]["armed"] is False
+
+
+async def test_a_reading_before_a_shed_lands_does_not_shed_a_second(
+    hass, world, clock, setup_balancer, register_shed_platform
+):
+    """
+    One over-budget moment sheds one rung while the first shed is landing.
+
+    The next meter reading used to replace the lowered estimate outright, so
+    a reading taken before the tank reacted shed the next rung too (plb-20).
+    Once the tank's own sensor has shown the drop, a later reading is taken
+    at its word.
+    """
+    register_shed_platform(UPSTAIRS, DOWNSTAIRS)
+    await setup_balancer()
+    await _tank_drawing(hass, UPSTAIRS, UPSTAIRS_POWER)
+    await _tank_drawing(hass, DOWNSTAIRS, DOWNSTAIRS_POWER)
+
+    await feed(hass, 9000)
+    assert ("generic_water_heater", "shed") in world.of(UPSTAIRS)
+    await clock.advance(3)
+    await feed(hass, 9010)
+    assert ("generic_water_heater", "shed") not in world.of(DOWNSTAIRS), (
+        "a reading taken before the first shed landed shed a second tank"
+    )
+
+    hass.states.async_set(UPSTAIRS_POWER, "0", {"unit_of_measurement": "W"})
+    await hass.async_block_till_done()
+    await clock.advance(3)
+    await feed(hass, 9000)
+    assert ("generic_water_heater", "shed") in world.of(DOWNSTAIRS), (
+        "the first shed's drop was still taken off a reading that includes it"
+    )

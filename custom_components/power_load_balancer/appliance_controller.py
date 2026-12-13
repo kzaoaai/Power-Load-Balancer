@@ -43,6 +43,7 @@ from .const import (
     REPEAT_SHED_WINDOW_SECONDS,
     RESTORE_MARGIN_FRACTION,
     RESTORE_SETTLE_SECONDS,
+    SHED_VERIFY_GRACE_SECONDS,
     RESTORE_SETTLED_FRACTION,
     RESTORE_SPACING_SECONDS,
     RESTORE_UNKNOWN_SIZE_FRACTION,
@@ -115,6 +116,7 @@ class ApplianceController:
         self._settling: dict[str, dict[str, float]] = {}
         self._restores_in_flight: dict[str, float] = {}
         self._restored_at: dict[str, float] = {}
+        self._sheds_in_flight: dict[str, dict[str, Any]] = {}
         self._cooldown_doublings: dict[str, int] = {}
         self.learner = DrawLearner()
         self.power_of: Callable[[str], float] = lambda _entity_id: 0.0
@@ -403,6 +405,68 @@ class ApplianceController:
                 continue
             total += watts
         return total
+
+    def note_shed_in_flight(
+        self, entity_id: str, expected_drop: float, meter_total: float
+    ) -> None:
+        """
+        Record a shed whose drop the meter may not show yet.
+
+        Its draw is taken off the house total until the meter shows the
+        drop, or a meter reading comes after its own sensor showed it, or
+        SHED_VERIFY_GRACE_SECONDS pass. The meter's next reading used to
+        replace the lowered estimate outright, so a reading taken before the
+        appliance reacted shed the next rung as well.
+        """
+        if expected_drop <= 0:
+            self._sheds_in_flight.pop(entity_id, None)
+            return
+        self._sheds_in_flight[entity_id] = {
+            "watts": float(expected_drop),
+            "meter": float(meter_total),
+            "since": monotonic(),
+            "dropped": False,
+        }
+
+    def forget_shed_in_flight(self, entity_id: str) -> None:
+        """Drop the record of a shed in flight, say because it failed."""
+        self._sheds_in_flight.pop(entity_id, None)
+
+    def _shed_landed(self, entity_id: str, power_of: Callable[[str], float]) -> bool:
+        """Return True once an appliance's own sensor shows its shed."""
+        hold = self._sheds_in_flight[entity_id]
+        return power_of(entity_id) < hold["watts"] * RESTORE_SETTLED_FRACTION
+
+    def shed_pending_power(self, power_of: Callable[[str], float]) -> float:
+        """Return the draw of sheds sent that the meter does not show yet."""
+        now = monotonic()
+        total = 0.0
+        for entity_id, hold in list(self._sheds_in_flight.items()):
+            if now - hold["since"] >= SHED_VERIFY_GRACE_SECONDS:
+                self._sheds_in_flight.pop(entity_id, None)
+                continue
+            if not hold["dropped"] and self._shed_landed(entity_id, power_of):
+                hold["dropped"] = True
+            total += hold["watts"]
+        return total
+
+    def note_meter_reading(
+        self, meter_total: float, power_of: Callable[[str], float]
+    ) -> None:
+        """
+        End the holds of sheds a new meter reading now includes.
+
+        A drop its own sensor showed before this reading is in it; one seen
+        only now may not be, so it is held for one more reading.
+        """
+        for entity_id, hold in list(self._sheds_in_flight.items()):
+            in_meter = meter_total <= hold["meter"] - (
+                hold["watts"] * RESTORE_SETTLED_FRACTION
+            )
+            if in_meter or hold["dropped"]:
+                self._sheds_in_flight.pop(entity_id, None)
+            elif self._shed_landed(entity_id, power_of):
+                hold["dropped"] = True
 
     def restore_spacing_remaining(self) -> float:
         """
@@ -1810,6 +1874,7 @@ class ApplianceController:
         self._restores_in_flight.clear()
         self._restored_at.clear()
         self._cooldown_doublings.clear()
+        self._sheds_in_flight.clear()
         self._last_restore_at = None
         self.battery_hold = None
 

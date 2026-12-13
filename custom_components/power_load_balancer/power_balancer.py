@@ -246,6 +246,7 @@ class PowerLoadBalancer:
         self._reported_sustained_failure = False
         self._below_arm_since = None
         self._unverified_sheds: set[str] = set()
+        self._estimate_cuts: dict[str, float] = {}
         self._last_tick_sweep: float | None = None
         self._meter_stale = False
         self._meter_stale_announced = False
@@ -1606,8 +1607,19 @@ class PowerLoadBalancer:
             self._last_tick_sweep = now
             self._evaluate_entity_health()
 
+        is_meter = event.data.get("entity_id") == self._main_power_sensor_entity_id
+
+        @callback
+        def _after_reading() -> None:
+            if is_meter:
+                self._appliance_controller.note_meter_reading(
+                    self._power_monitor.get_total_house_power(),
+                    self._measured_power_for_appliance,
+                )
+            self.async_check_and_balance()
+
         await self._power_monitor.handle_power_sensor_state_change(
-            event, self.async_check_and_balance
+            event, _after_reading
         )
         self._learn_draw(event)
 
@@ -1736,8 +1748,18 @@ class PowerLoadBalancer:
 
     @callback
     def get_total_house_power(self) -> float:
-        """Return the current total house power as measured by the main power sensor."""
-        return self._power_monitor.get_total_house_power()
+        """
+        Return the house total from the main meter, less sheds still landing.
+
+        A shed sent is not in the meter until the appliance has reacted and
+        the meter has reported again; counted meanwhile, one over-budget
+        moment shed a second appliance that was not needed.
+        """
+        return self._power_monitor.get_total_house_power() - (
+            self._appliance_controller.shed_pending_power(
+                self._measured_power_for_appliance
+            )
+        )
 
     def _meter_unit_problem(self, state: Any) -> str | None:
         """
@@ -2536,11 +2558,18 @@ class PowerLoadBalancer:
 
     @callback
     def _balance_down(self, reason: str | None = None) -> bool:
-        """Turn off appliances to bring power usage below budget."""
+        """
+        Turn off appliances to bring power usage below budget.
+
+        Over the budget (no reason given) every reading sheds, so a shed
+        still landing is held off the house total until the meter shows it.
+        A sustained shed waits its own dwell before the next one, and only
+        lowers the estimate until the next reading, as it always did.
+        """
         return self._balancing_engine.balance_down(
             self._appliance_controller.is_appliance_shed,
             self._get_sensor_power_for_appliance,
-            self._power_monitor.reduce_estimated_power,
+            self._note_shed_in_flight if reason is None else self._cut_estimate,
             self._appliance_controller.is_appliance_balanced_off,
             self._turn_off_appliance_for_balancing,
             reason,
@@ -2589,6 +2618,22 @@ class PowerLoadBalancer:
             drew,
             self.get_total_house_power,
             self._get_effective_budget,
+        )
+
+    def _cut_estimate(self, entity_id: str, expected_drop: float) -> None:
+        """Lower the estimate until the next reading; a drop of 0 undoes it."""
+        if expected_drop > 0:
+            self._estimate_cuts[entity_id] = expected_drop
+            self._power_monitor.reduce_estimated_power(expected_drop)
+        else:
+            self._power_monitor.reduce_estimated_power(
+                -self._estimate_cuts.pop(entity_id, 0.0)
+            )
+
+    def _note_shed_in_flight(self, entity_id: str, expected_drop: float) -> None:
+        """Hold a shed's drop off the house total until the meter shows it."""
+        self._appliance_controller.note_shed_in_flight(
+            entity_id, expected_drop, self._power_monitor.get_total_house_power()
         )
 
     def _get_effective_budget(self) -> float:
