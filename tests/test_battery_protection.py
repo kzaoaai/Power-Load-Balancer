@@ -956,6 +956,36 @@ async def _restart(hass: HomeAssistant, entry) -> None:
     assert entry.state is ConfigEntryState.LOADED
 
 
+async def test_a_release_during_the_trip_stops_the_turn_offs(
+    hass, world, clock, setup_balancer
+):
+    """
+    The trip turns appliances off one after the other; a release stops it.
+
+    Without the check, the loop kept turning off what the release was
+    giving back (plb-67).
+    """
+    entry = await _protected(hass, world, setup_balancer)
+    balancer = balancer_of(hass, entry)
+    original = balancer._turn_off_appliance_for_balancing
+    turned_off: list[str] = []
+
+    async def _released_meanwhile(
+        entity_id: str, reason: str, **kwargs: object
+    ) -> None:
+        turned_off.append(entity_id)
+        if len(turned_off) == 1:
+            balancer.set_battery_armed(False)
+        await original(entity_id, reason, **kwargs)
+
+    balancer._turn_off_appliance_for_balancing = _released_meanwhile
+    await _running(hass)
+    await _level(hass, 20)
+    await _wait(hass, clock, 61)
+
+    assert len(turned_off) == 1, turned_off
+
+
 async def test_a_hold_survives_a_restart(hass, world, clock, setup_balancer):
     """
     Between the cutoff and the margin only the hold says the house is held.
