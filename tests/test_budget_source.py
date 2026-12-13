@@ -123,6 +123,31 @@ async def test_a_flip_between_supplies_with_one_budget_keeps_the_raise(
     assert balancer.power_budget == 8000, "the flip restarted the raise delay"
 
 
+async def test_the_budget_shows_its_supply_and_a_raise_waiting(
+    hass, world, setup_balancer
+):
+    """Read-only attributes: why the budget is what it is, and what comes (x-30)."""
+    await _setup(hass, setup_balancer, "Generator")
+    attributes = hass.states.get(BUDGET_ENTITY).attributes
+    assert attributes["budget_source"] == "Generator"
+    assert attributes["pending_raise_to"] is None
+    assert attributes["raise_due_at"] is None
+
+    hass.states.async_set(SOURCE, "Solar")
+    await hass.async_block_till_done()
+    attributes = hass.states.get(BUDGET_ENTITY).attributes
+    assert attributes["budget_source"] == "Generator"
+    assert attributes["pending_raise_to"] == 8000
+    assert attributes["raise_due_at"]
+
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=61))
+    await hass.async_block_till_done()
+    attributes = hass.states.get(BUDGET_ENTITY).attributes
+    assert attributes["budget_source"] == "Solar"
+    assert attributes["pending_raise_to"] is None
+    assert attributes["raise_due_at"] is None
+
+
 async def _restart(hass, entry) -> None:
     await hass.config_entries.async_unload(entry.entry_id)
     await hass.async_block_till_done()

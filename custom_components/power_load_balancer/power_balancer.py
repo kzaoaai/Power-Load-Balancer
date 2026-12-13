@@ -279,6 +279,7 @@ class PowerLoadBalancer:
         self._budget_source_unsub: Callable[[], None] | None = None
         self._budget_raise_unsub: Callable[[], None] | None = None
         self._budget_raise_target: float | None = None
+        self._budget_raise_due: str | None = None
         self._battery_entity: str | None = (
             config_data.get(CONF_BATTERY_ENTITY) or None
             if config_data.get(CONF_BATTERY_PROTECTION)
@@ -656,16 +657,44 @@ class PowerLoadBalancer:
     def _cancel_budget_raise(self) -> None:
         """Drop a pending budget rise, if any."""
         self._budget_raise_target = None
+        self._budget_raise_due = None
         if self._budget_raise_unsub is not None:
             self._budget_raise_unsub()
             self._budget_raise_unsub = None
+            self._refresh_budget_entity()
 
     def _note_source_in_force(self, source_state: str) -> None:
         """Save the supply whose budget is in force, for the next start."""
         if self._budget_source_entity:
+            before = self._appliance_controller.budget_source
             self._appliance_controller.set_budget_source(
                 self._budget_source_entity, source_state
             )
+            if self._appliance_controller.budget_source != before:
+                self._refresh_budget_entity()
+
+    def _refresh_budget_entity(self) -> None:
+        """Let the budget number show a change of supply or of a raise waiting."""
+        if self._budget_entity is not None and self._budget_entity.hass is not None:
+            self._budget_entity.async_write_ha_state()
+
+    def budget_attributes(self) -> dict[str, Any]:
+        """
+        Return the supply whose budget is in force, and a raise still waiting.
+
+        Read-only. Without them, a low budget because the source flipped
+        looked the same as one because the generator was on. The due time is
+        a timestamp, not a countdown, so it is recorded once per raise.
+        """
+        source = self._appliance_controller.budget_source
+        target = self._budget_raise_target
+        return {
+            "budget_source": source.get("state") if source else None,
+            "pending_raise_to": (
+                round(self._units.to_display(target), 1) if target is not None else None
+            ),
+            "raise_due_at": self._budget_raise_due,
+        }
 
     def _apply_source_budget(self, source_state: str, *, immediate: bool) -> None:
         """
@@ -706,6 +735,7 @@ class PowerLoadBalancer:
         def _raise(_now: Any) -> None:
             self._budget_raise_unsub = None
             self._budget_raise_target = None
+            self._budget_raise_due = None
             self.set_power_budget(target)
             self._note_source_in_force(source_state)
 
@@ -713,6 +743,9 @@ class PowerLoadBalancer:
             self.hass, self._budget_raise_delay, _raise
         )
         self._budget_raise_target = target
+        due = dt.utcnow() + timedelta(seconds=self._budget_raise_delay)
+        self._budget_raise_due = due.replace(microsecond=0).isoformat()
+        self._refresh_budget_entity()
 
     def register_budget_entity(self, entity: Any) -> None:
         """Register the budget number entity so it shows source-driven changes."""

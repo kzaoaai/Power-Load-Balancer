@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from homeassistant.components.number import NumberEntity, NumberMode
 from homeassistant.core import HomeAssistant
@@ -138,6 +138,11 @@ class PowerBudgetNumber(NumberEntity):
                 model=DEVICE_MODEL,
             )
         return None
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        """Return the supply whose budget is in force and a raise waiting."""
+        return self._balancer.budget_attributes()
 
     @property
     def native_value(self) -> float:
