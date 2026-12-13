@@ -351,7 +351,9 @@ async def test_a_meter_restore_that_could_do_nothing_keeps_its_size(
     controller = balancer_of(hass, entry)._appliance_controller
     attempts: list[str] = []
 
-    async def _could_not(entity_id: str, reason: str | None = None) -> bool:
+    async def _could_not(
+        entity_id: str, reason: str | None = None, **_kwargs: object
+    ) -> bool:
         attempts.append(entity_id)
         return False
 

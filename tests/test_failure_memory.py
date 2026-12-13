@@ -1,0 +1,155 @@
+"""
+Budget sheds and restores remember a failure, as the battery path does.
+
+A shed that kept failing blocked the ladder, a restore that raised was tried
+on every reading with a notice each time, and a release that failed while
+letting go dropped the appliance from the books with its shed flag still on
+(plb-16, plb-17, plb-26, x-5).
+"""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+import pytest
+from homeassistant.exceptions import HomeAssistantError
+
+from tests.conftest import (
+    DOWNSTAIRS,
+    DOWNSTAIRS_POWER,
+    TANK_VA,
+    UPSTAIRS,
+    UPSTAIRS_POWER,
+    balancer_of,
+    feed,
+)
+
+if TYPE_CHECKING:
+    from homeassistant.core import ServiceCall
+
+
+async def _tanks_drawing(hass) -> None:
+    for tank, sensor in ((UPSTAIRS, UPSTAIRS_POWER), (DOWNSTAIRS, DOWNSTAIRS_POWER)):
+        hass.states.async_set(tank, "electric", {"operation_list": ["electric", "off"]})
+        hass.states.async_set(sensor, str(TANK_VA), {"unit_of_measurement": "W"})
+    await hass.async_block_till_done()
+
+
+def _failing(hass, world, service: str, entity_id: str) -> None:
+    """Make one tank's shed or release service raise; the other still works."""
+    original = hass.services._services["generic_water_heater"][service]
+
+    async def _handler(call: ServiceCall) -> None:
+        targets = call.data.get("entity_id")
+        targets = [targets] if isinstance(targets, str) else list(targets or [])
+        if entity_id in targets:
+            world.calls.append(("generic_water_heater", f"{service}_failed", entity_id))
+            msg = f"{entity_id} does not answer"
+            raise HomeAssistantError(msg)
+        await original.job.target(call)
+
+    hass.services.async_register("generic_water_heater", service, _handler)
+
+
+async def test_a_shed_that_keeps_failing_does_not_block_the_ladder(
+    hass, world, clock, setup_balancer, register_shed_platform
+):
+    """The rung whose turn-off raised is skipped; the next one is shed."""
+    register_shed_platform(UPSTAIRS, DOWNSTAIRS)
+    await setup_balancer()
+    await _tanks_drawing(hass)
+    _failing(hass, world, "shed", UPSTAIRS)
+
+    await feed(hass, 9000)
+    assert ("generic_water_heater", "shed_failed", UPSTAIRS) in world.calls
+    await clock.advance(3)
+    await feed(hass, 9010)
+
+    assert ("generic_water_heater", "shed") in world.of(DOWNSTAIRS), world.calls
+    assert world.calls.count(("generic_water_heater", "shed_failed", UPSTAIRS)) == 1
+
+
+async def test_a_restore_that_raises_waits_another_cooldown(
+    hass, world, clock, setup_balancer, register_shed_platform
+):
+    """Not a new call and a new notice on every reading."""
+    register_shed_platform(UPSTAIRS, DOWNSTAIRS)
+    entry = await setup_balancer()
+    controller = balancer_of(hass, entry)._appliance_controller
+    await _tanks_drawing(hass)
+    await feed(hass, 9000)
+    assert ("generic_water_heater", "shed") in world.of(UPSTAIRS)
+    hass.states.async_set(UPSTAIRS_POWER, "0", {"unit_of_measurement": "W"})
+    _failing(hass, world, "release", UPSTAIRS)
+
+    await clock.advance(200)
+    await feed(hass, 1000)
+    await clock.advance(31)
+    await feed(hass, 1010)
+    await clock.advance(31)
+    await feed(hass, 1000)
+
+    failed = ("generic_water_heater", "release_failed", UPSTAIRS)
+    assert world.calls.count(failed) == 1, world.calls
+    assert UPSTAIRS in controller.get_balanced_off_appliances()
+
+
+async def test_switching_balancing_off_keeps_a_tank_it_could_not_give_back(
+    hass, world, clock, setup_balancer, register_shed_platform
+):
+    """Refused with a message, still held, and restored later by the rules."""
+    register_shed_platform(UPSTAIRS, DOWNSTAIRS)
+    entry = await setup_balancer()
+    balancer = balancer_of(hass, entry)
+    await _tanks_drawing(hass)
+    await feed(hass, 9000)
+    assert ("generic_water_heater", "shed") in world.of(UPSTAIRS)
+    _failing(hass, world, "release", UPSTAIRS)
+    subentry = next(
+        sub for sub in entry.subentries.values() if sub.data["appliance"] == UPSTAIRS
+    )
+
+    with pytest.raises(HomeAssistantError):
+        await balancer.async_set_appliance_balancing(
+            subentry.subentry_id, enabled=False
+        )
+
+    assert UPSTAIRS in balancer._appliance_controller.get_balanced_off_appliances()
+    assert balancer.is_balanced(UPSTAIRS)
+    assert entry.subentries[subentry.subentry_id].data["balancing_enabled"]
+
+
+async def test_disabling_keeps_a_tank_it_could_not_give_back(
+    hass, world, clock, setup_balancer, register_shed_platform
+):
+    """Dropped from the books, the tank kept its shed flag with no one to lift it."""
+    register_shed_platform(UPSTAIRS, DOWNSTAIRS)
+    entry = await setup_balancer()
+    balancer = balancer_of(hass, entry)
+    await _tanks_drawing(hass)
+    await feed(hass, 9000)
+    _failing(hass, world, "release", UPSTAIRS)
+
+    await balancer.async_disable_and_restore()
+
+    assert UPSTAIRS in balancer._appliance_controller.get_balanced_off_appliances()
+
+
+async def test_a_tank_that_comes_back_shed_is_adopted(
+    hass, world, clock, setup_balancer, register_shed_platform
+):
+    """Unavailable at startup, it could not say it was shed until it came back."""
+    register_shed_platform(UPSTAIRS, DOWNSTAIRS)
+    hass.states.async_set(UPSTAIRS, "unavailable", {})
+    entry = await setup_balancer()
+    controller = balancer_of(hass, entry)._appliance_controller
+    assert UPSTAIRS not in controller.get_balanced_off_appliances()
+
+    hass.states.async_set(
+        UPSTAIRS,
+        "electric",
+        {"operation_list": ["electric", "off"], "load_shed": True},
+    )
+    await hass.async_block_till_done()
+
+    assert UPSTAIRS in controller.get_balanced_off_appliances()

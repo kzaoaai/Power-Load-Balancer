@@ -43,13 +43,13 @@ from .const import (
     REPEAT_SHED_WINDOW_SECONDS,
     RESTORE_MARGIN_FRACTION,
     RESTORE_SETTLE_SECONDS,
-    SHED_VERIFY_GRACE_SECONDS,
     RESTORE_SETTLED_FRACTION,
     RESTORE_SPACING_SECONDS,
     RESTORE_UNKNOWN_SIZE_FRACTION,
     SHED_AWARE_PLATFORMS,
     SHED_SIZE_BASIS_NOMINAL,
     SHED_STORE_SAVE_DELAY_SECONDS,
+    SHED_VERIFY_GRACE_SECONDS,
     appliance_control_issue_id,
 )
 from .context_logger import ContextLogger
@@ -1720,7 +1720,12 @@ class ApplianceController:
             ) from exc
 
     async def turn_on_appliance_service(
-        self, entity_id: str, reason: str, context: Context | None = None
+        self,
+        entity_id: str,
+        reason: str,
+        context: Context | None = None,
+        *,
+        problem_category: str = NOTIFY_PROBLEM,
     ) -> bool:
         """
         Handle the turn_on_appliance service call.
@@ -1732,6 +1737,8 @@ class ApplianceController:
             entity_id: Entity ID of the appliance to turn on.
             reason: Reason for turning on the appliance.
             context: Optional Home Assistant context.
+            problem_category: The category of the line written when it
+                fails.
 
         Returns:
             False when nothing could be done to turn it on, so the caller
@@ -1823,7 +1830,7 @@ class ApplianceController:
                 self._event_log_sensor.add_log_entry(
                     f"Service call failed: Cannot turn on {entity_id}. "
                     f"Error: {exc.error_code}",
-                    category=NOTIFY_PROBLEM,
+                    category=problem_category,
                 )
             msg = f"Cannot control appliance {entity_id}: {exc}"
             raise ApplianceControlError(
@@ -1837,7 +1844,7 @@ class ApplianceController:
                 self._event_log_sensor.add_log_entry(
                     f"Service call failed: Turn on {entity_id}. "
                     "Error: Service call failed",
-                    category=NOTIFY_PROBLEM,
+                    category=problem_category,
                 )
             msg = f"Failed to turn on appliance {entity_id}: {exc}"
             raise ApplianceControlError(
@@ -1851,7 +1858,7 @@ class ApplianceController:
                 self._event_log_sensor.add_log_entry(
                     f"Service call failed: Turn on {entity_id}. "
                     f"Error: {type(exc).__name__}",
-                    category=NOTIFY_PROBLEM,
+                    category=problem_category,
                 )
             msg = f"Unexpected error turning on appliance {entity_id}: {exc}"
             raise ApplianceControlError(

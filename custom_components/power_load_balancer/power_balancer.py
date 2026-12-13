@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any
 from homeassistant.components.media_player.const import MediaPlayerEntityFeature
 from homeassistant.const import CONF_ENTITY_ID
 from homeassistant.core import Context, callback
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.device_registry import async_get as async_get_device_registry
 from homeassistant.helpers.event import (
@@ -97,6 +98,8 @@ from .const import (
     RECORD_ONLY,
     RESTORE_MARGIN_FRACTION,
     RESTORE_UNKNOWN_SIZE_FRACTION,
+    SHED_RETRY_MAX_SECONDS,
+    SHED_RETRY_SECONDS,
     SHED_STORE_VERSION,
     SHED_VERIFY_GRACE_SECONDS,
     SUSTAINED_DISARM_GRACE_SECONDS,
@@ -247,6 +250,8 @@ class PowerLoadBalancer:
         self._below_arm_since = None
         self._unverified_sheds: set[str] = set()
         self._estimate_cuts: dict[str, float] = {}
+        self._shed_failures: dict[str, tuple[int, float]] = {}
+        self._restore_failed: set[str] = set()
         self._last_tick_sweep: float | None = None
         self._meter_stale = False
         self._meter_stale_announced = False
@@ -413,6 +418,35 @@ class PowerLoadBalancer:
             self.set_power_budget(source_target)
 
         _LOGGER.debug("PowerLoadBalancer setup complete.")
+
+    def _adopt_on_sight(self, entity_id: str, old_state: Any, new_state: Any) -> None:
+        """
+        Take back an appliance that comes back reporting itself shed.
+
+        At startup a tank that is still unavailable cannot say it is shed,
+        and one that was unavailable when the balancer let go kept its shed
+        flag. Either way nothing would ever release it. Only an appliance
+        appearing, or coming back from unknown or unavailable, is taken: one
+        shed by hand while running is left to whoever shed it.
+        """
+        if (
+            not self._enabled
+            or (
+                old_state is not None
+                and old_state.state not in ("unknown", "unavailable")
+            )
+            or self._appliance_controller.is_appliance_balanced_off(entity_id)
+            or not self._appliance_controller.state_reports_shed(entity_id, new_state)
+        ):
+            return
+        self._appliance_controller.mark_appliance_balanced_off(
+            entity_id, "adopted: appliance came back reporting it is shed"
+        )
+        _LOGGER.info(
+            "Adopted %s: it came back reporting itself shed, so the balancer "
+            "will restore it when there is headroom",
+            entity_id,
+        )
 
     def _saved_source_budget(self, record: object) -> float | None:
         """
@@ -1551,14 +1585,26 @@ class PowerLoadBalancer:
         for entity_id in balanced_off:
             self._appliance_controller.cancel_scheduled_turn_on(entity_id)
             try:
-                await self._appliance_controller.turn_on_appliance_service(
+                restored = await self._appliance_controller.turn_on_appliance_service(
                     entity_id, "Balancer disabled - restoring appliance"
                 )
             except Exception:
                 _LOGGER.exception(
                     "Failed to restore appliance %s during disable", entity_id
                 )
-            self._appliance_controller.remove_from_balanced_off(entity_id)
+                restored = False
+            if restored:
+                self._appliance_controller.remove_from_balanced_off(entity_id)
+                continue
+            # Kept on the books and in the saved record: enabling the
+            # balancer again, or a restart, gives it back by the normal
+            # rules. Dropped, a tank kept its shed flag with nothing left to
+            # release it.
+            self._event_dispatcher.add_log_entry(
+                f"Could not give {entity_id} back while disabling; it stays "
+                "held until the balancer is enabled again or it is turned on",
+                category=NOTIFY_PROBLEM,
+            )
 
     def register_event_log_sensor(self, sensor: Any) -> None:
         """
@@ -1646,6 +1692,7 @@ class PowerLoadBalancer:
             new_state.state,
         )
 
+        self._adopt_on_sight(entity_id, old_state, new_state)
         is_now_active = self._state_is_drawing(entity_id, new_state)
         was_active = self._state_is_drawing(entity_id, old_state)
 
@@ -2027,6 +2074,7 @@ class PowerLoadBalancer:
         if subentry is None:
             return
         appliance = subentry.data.get(CONF_APPLIANCE)
+        kept = list(self._monitored_sensors)
         if not enabled:
             # Leave it out of this instance at once, as the reload will: the
             # restore below otherwise lands in a house still over budget and
@@ -2043,16 +2091,19 @@ class PowerLoadBalancer:
             and self._appliance_controller.is_appliance_balanced_off(appliance)
         ):
             self._appliance_controller.cancel_scheduled_turn_on(appliance)
-            try:
-                await self._restore_appliance(
-                    appliance, "Balancing switched off for this appliance"
+            if not await self._restore_appliance(
+                appliance, "Balancing switched off for this appliance"
+            ):
+                # Left out while still held, nothing would ever give it back:
+                # a tank keeps its own shed flag across restarts. It stays
+                # balanced, and is restored by the normal rules.
+                self._monitored_sensors[:] = kept
+                message = (
+                    f"Could not give {appliance} back, so its balancing stays "
+                    "on; switch it off again once the appliance is back on"
                 )
-            except Exception:
-                _LOGGER.exception(
-                    "Could not give %s back before switching its balancing off",
-                    appliance,
-                )
-            self._appliance_controller.remove_from_balanced_off(appliance)
+                self._event_dispatcher.add_log_entry(message, category=NOTIFY_PROBLEM)
+                raise HomeAssistantError(message)
         self.hass.config_entries.async_update_subentry(
             entry,
             subentry,
@@ -2509,9 +2560,15 @@ class PowerLoadBalancer:
 
     async def _restore_appliance(
         self, entity_id: str, reason: str, expected_power: float = 0.0
-    ) -> None:
+    ) -> bool:
         """
         Restore an appliance and remove it from balanced off tracking.
+
+        Returns True only when it is back and off the books. A turn-on that
+        raised or did nothing keeps it held, and it is tried again after
+        another cooldown; only the first failure in a row is a problem
+        notification. Retried on every reading, a cloud device that timed
+        out sent a new call and a notice every few seconds.
 
         Args:
             entity_id: Entity ID of the appliance to restore.
@@ -2519,32 +2576,47 @@ class PowerLoadBalancer:
             expected_power: What it is expected to draw once back, in watts.
 
         """
-        self._appliance_controller.note_own_restore(entity_id)
+        controller = self._appliance_controller
+        controller.note_own_restore(entity_id)
         try:
-            restored = await self._appliance_controller.turn_on_appliance_service(
-                entity_id, reason
+            restored = await controller.turn_on_appliance_service(
+                entity_id,
+                reason,
+                problem_category=(
+                    RECORD_ONLY if entity_id in self._restore_failed else NOTIFY_PROBLEM
+                ),
             )
+        except Exception:
+            _LOGGER.warning(
+                "Could not restore %s; trying again after its cooldown",
+                entity_id,
+                exc_info=entity_id not in self._restore_failed,
+            )
+            restored = False
         except BaseException:
-            self._appliance_controller.forget_own_restore(entity_id)
+            controller.forget_own_restore(entity_id)
             raise
         finally:
-            self._appliance_controller.end_restore(entity_id)
+            controller.end_restore(entity_id)
         if not restored:
             # Nothing could turn it back on (a climate with no usable HVAC
-            # mode, say). Forgetting it would leave it off for good; keep
-            # holding it and try again after another cooldown.
-            self._appliance_controller.forget_own_restore(entity_id)
-            self._appliance_controller.restart_cooldown(entity_id)
-            return
-        if self._appliance_controller.battery_hold:
+            # mode, an unavailable device). Forgetting it would leave it off
+            # for good; keep holding it and try again after another cooldown.
+            controller.forget_own_restore(entity_id)
+            controller.restart_cooldown(entity_id)
+            self._restore_failed.add(entity_id)
+            return False
+        self._restore_failed.discard(entity_id)
+        if controller.battery_hold:
             # The battery fell to the cutoff while this turn-on was on its
             # way. The appliance stays on the books as held, with its size:
             # the turn-on handler turns it off when its state shows it on,
             # or already has.
-            return
-        self._appliance_controller.remove_from_balanced_off(entity_id)
-        self._appliance_controller.note_restore_settling(entity_id, expected_power)
-        self._appliance_controller.forget_expected_power_restoration(entity_id)
+            return False
+        controller.remove_from_balanced_off(entity_id)
+        controller.note_restore_settling(entity_id, expected_power)
+        controller.forget_expected_power_restoration(entity_id)
+        return True
 
     def _cancel_turn_on_timer(self, entity_id: str) -> None:
         """
@@ -2570,10 +2642,41 @@ class PowerLoadBalancer:
             self._appliance_controller.is_appliance_shed,
             self._get_sensor_power_for_appliance,
             self._note_shed_in_flight if reason is None else self._cut_estimate,
-            self._appliance_controller.is_appliance_balanced_off,
-            self._turn_off_appliance_for_balancing,
+            self._held_or_backing_off,
+            self._shed_for_budget,
             reason,
         )
+
+    def _held_or_backing_off(self, entity_id: str) -> bool:
+        """Return True for an appliance held off, or whose last shed failed."""
+        if self._appliance_controller.is_appliance_balanced_off(entity_id):
+            return True
+        failure = self._shed_failures.get(entity_id)
+        return failure is not None and monotonic() < failure[1]
+
+    async def _shed_for_budget(self, entity_id: str, reason: str) -> None:
+        """
+        Shed for the budget, remembering a failure as the battery path does.
+
+        An appliance whose turn-off raised and that still runs is left out of
+        the ladder for a while, so the rungs above it are shed instead, and
+        only its first failure in a row is a problem notification.
+        """
+        failures = self._shed_failures.get(entity_id, (0, 0.0))[0]
+        try:
+            await self._turn_off_appliance_for_balancing(
+                entity_id,
+                reason,
+                problem_category=RECORD_ONLY if failures else NOTIFY_PROBLEM,
+            )
+        except Exception:
+            failures += 1
+            backoff = min(
+                SHED_RETRY_SECONDS * 2 ** (failures - 1), SHED_RETRY_MAX_SECONDS
+            )
+            self._shed_failures[entity_id] = (failures, monotonic() + backoff)
+            raise
+        self._shed_failures.pop(entity_id, None)
 
     async def _turn_off_appliance_for_balancing(
         self,

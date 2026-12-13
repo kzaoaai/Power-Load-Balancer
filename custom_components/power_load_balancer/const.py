@@ -123,6 +123,13 @@ SUSTAINED_ESCALATION_WINDOW_SECONDS = 180
 SUSTAINED_ESCALATION_DWELL_SECONDS = 15
 SUSTAINED_DISARM_GRACE_SECONDS = 15
 SHED_VERIFY_GRACE_SECONDS = 45
+
+# A budget shed whose turn-off raised (the appliance still running) leaves
+# that rung out of the ladder for this long, doubling with each failure up
+# to the cap, so the rungs above it are shed meanwhile. Retried on every
+# reading, one wedged device blocked the whole ladder.
+SHED_RETRY_SECONDS = 30
+SHED_RETRY_MAX_SECONDS = 900
 POWER_TICK_SWEEP_SECONDS = 10
 
 # A main meter silent this long has stopped reporting even if it still shows
