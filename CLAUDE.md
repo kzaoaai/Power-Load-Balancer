@@ -27,7 +27,7 @@
 
 ## Test and lint
 
-- `./scripts/test` runs the suite (304 tests). It needs `.venv` on Python
+- `./scripts/test` runs the suite (324 tests). It needs `.venv` on Python
   3.14, built from `requirements_test.txt` as `AGENTS.md` describes (harness
   0.13.375 = HA 2026.10.4; the 3.12 / HA 2025.1 harness had no subentries).
 - `uvx ruff@<version pinned in requirements.txt> check .` reports 24
@@ -67,8 +67,10 @@ Production installs the fork through the Home Assistant Marketplace
 ## Current state and open items
 
 - Latest release: **v2.3.0** (2026-12-08). v2.2.2 was never released by
-  itself, so the v2.3.0 notes cover both. Release notes on GitHub carry the
-  per-version history; what follows is the shape of the code now.
+  itself, so the v2.3.0 notes cover both. v2.4.0 (the 2026-12-13 energy
+  review's fixes) is committed and awaits AA's go-ahead to release. Release
+  notes on GitHub carry the per-version history; what follows is the shape
+  of the code now.
 - **Appliances are config subentries** of type `appliance` (unique id = the
   appliance entity; data = the per-appliance dict plus `balancing_enabled`).
   `async_migrate_entry` 1.3 moved `data["power_sensors"]` into subentries,
@@ -93,7 +95,14 @@ Production installs the fork through the Home Assistant Marketplace
   holds the source picker, the raise delay and one number field per state
   (declared `options`, 30 days of recorder history, current state, saved
   ones, plus `add_states`). Submitting a new entity re-lists its states and
-  clears the map. Lower budget applies at once, higher after the delay.
+  clears the map. Lower budget applies at once, higher after the delay; a
+  raise already waiting for the same budget keeps its timer (Battery and
+  Solar share one). The supply whose budget is in force is saved in the
+  shed Store (`budget_source`) and is the budget a start runs on while the
+  source reads unknown or unavailable (decision 4, 2026-12-13: not the
+  stored figure, not the lowest budget; Felicity's Home Power Source reads
+  unknown after a restart until its probe is seen). The budget number
+  shows `budget_source`, `pending_raise_to` and `raise_due_at`.
 - **Shedding/restoring**: sheds persist across restarts in a per-entry
   Store; restores go most important first, 30 s apart, with a 2% margin and
   the restored draw reserved until its sensor shows it (max 150 s). A
@@ -129,6 +138,32 @@ Production installs the fork through the Home Assistant Marketplace
   size (`cancel_scheduled_turn_on(keep_size=True)`), so a turn-on that did
   nothing is sized the same on the next attempt; the size goes once the
   appliance is back on.
+- **Repeat sheds and failures** (v2.4.0):
+  - An appliance shed within 300 s of its own restore doubles its
+    cooldown (cap 30 min); a 10 min run, a turn-on by hand or any budget
+    rise ends the doubling (`current_cooldown`). Constants, no option.
+  - Release on raise (a budget rise ends the cooldown of what the lower
+    budget shed) skips constant-power loads, which always serve their
+    cooldown (AA, decision 6, 2026-12-13). The living-room AC counts only
+    if its load type is set to constant power.
+  - An over-budget shed is held off the house total until the meter drops
+    by half its draw, a reading follows its own sensor showing the drop,
+    or 20 s; no restore starts meanwhile. Sustained sheds keep their dwell
+    and the one-reading estimate cut.
+  - A budget shed whose turn-off raised leaves that rung out of the ladder
+    for 30 s, doubling to 15 min; a restore that raised (either path)
+    waits another cooldown with its size. Only the first failure in a row
+    notifies.
+  - Nothing is dropped from the books unless it came back: PLB enable off
+    is refused (an error in the UI) for an appliance that cannot be given
+    back or is held for the battery; disabling the balancer keeps what it
+    could not give back. An appliance not yet seen valid since setup that
+    first appears reporting itself shed is adopted, as at startup.
+  - Not fixed: deleting or re-pointing a shed appliance's subentry, or
+    removing the entry, still leaves it shed (plb-25).
+- The balancer's Enabled switch is kept in `entry.data`
+  (`balancer_enabled`, an entity-owned key) since v2.4.0; the restored
+  state is only a fallback.
 - **Units** (`units.py`, v2.2.0): `measure_unit` power (default) or
   current. The balancing code never changes unit: it runs in engine units,
   watts in power mode and amps x 230 in current mode, so every fraction and
@@ -162,10 +197,13 @@ Production installs the fork through the Home Assistant Marketplace
     a slider for the cutoff and a separate switch to pause it, both as
     entities on the device and not options, and both return rules. The
     margin (5 points) and the dwell (60 s) are constants in `const.py`.
+    A supply ends a hold only once seen for the same 60 s dwell; the level
+    and the switch end it at once (AA, decision 5, 2026-12-13).
     A reserve-until-morning plan computed from the inverter's figures was
     dropped: no logic shared with the inverter's integration.
   - The TRIP reason text is read outside this repo. On prod a Home
-    Assistant automation ("Notification - Battery protection room message",
+    Assistant automation ("Notification - Power Battery Protection Room
+    Message", `automation.notification_battery_protection_room_message`,
     since 2026-12-08) watches the "Shed by load balancer" sensors and acts
     when their `reason` attribute starts with "Battery protection" (built in
     `power_balancer.py`). Rewording it breaks that automation silently:
@@ -220,7 +258,7 @@ Production installs the fork through the Home Assistant Marketplace
     which answer for a made-up switch.
   - Seen in production (cutoff 20 %, the generator and the grid as supply
     states): holds that start at the cutoff and end the moment the
-    generator takes over, the trip notification, and budget sheds between
+    generator takes over (before the 60 s supply dwell of v2.4.0), the trip notification, and budget sheds between
     holds keeping their own reason text. Not yet seen there, so resting on
     the tests alone: a hold ended by the level (the battery has climbed to
     cutoff + 3 on solar before a supply arrived, never to + 5), and a
@@ -265,7 +303,12 @@ Production installs the fork through the Home Assistant Marketplace
   - `log_filter.py` at the repo root (a dev script, not shipped) passes
     `%s` without an argument.
 - Decided against (do not re-propose): a grace delay before a budget
-  drop applies; separate W and VA limits; lowering the 50 W learning
+  drop applies; a guard for amps typed as the budget while switching the
+  unit to power (the re-shown form says what was taken, and budgets under
+  1000 W are legitimate; plb1210-o5, decision 16); tying the battery charge
+  to PLB's headroom: when house load plus the utility charge goes over the
+  budget, the tanks are shed and the charge keeps running, sized by the
+  inverter's per-supply charge current (decision 15); separate W and VA limits; lowering the 50 W learning
   floor (it separates running from standby; fixed mode covers the rest);
   deleting upstream's unused `CircuitBreaker`, `log_performance`,
   `RateLimitError` and `NonRetryableError` (it only widens merges).
