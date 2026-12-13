@@ -316,13 +316,15 @@ async def test_a_reading_during_a_timer_restore_starts_no_second_restore(  # noq
     turn_on = controller.turn_on_appliance_service
     seen = {"reading": False}
 
-    async def _slow_turn_on(entity_id: str, reason: str | None = None) -> bool:
+    async def _slow_turn_on(
+        entity_id: str, reason: str | None = None, **kwargs: object
+    ) -> bool:
         if not seen["reading"]:
             seen["reading"] = True
             _a_reading_mid_call(hass)
             for _ in range(20):
                 await asyncio.sleep(0)
-        return await turn_on(entity_id, reason)
+        return await turn_on(entity_id, reason, **kwargs)
 
     monkeypatch.setattr(controller, "turn_on_appliance_service", _slow_turn_on)
     await _timer_restore(hass, controller, 1000)

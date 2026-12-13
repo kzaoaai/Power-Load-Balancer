@@ -153,3 +153,69 @@ async def test_a_tank_that_comes_back_shed_is_adopted(
     await hass.async_block_till_done()
 
     assert UPSTAIRS in controller.get_balanced_off_appliances()
+
+
+async def test_balancing_stays_on_for_an_appliance_held_for_the_battery(
+    hass, world, clock, setup_balancer, register_shed_platform
+):
+    """Its turn-on would be refused and undone at once: a relay cycled."""
+    register_shed_platform(UPSTAIRS, DOWNSTAIRS)
+    entry = await setup_balancer()
+    balancer = balancer_of(hass, entry)
+    await _tanks_drawing(hass)
+    await feed(hass, 9000)
+    world.clear()
+    balancer._appliance_controller.battery_hold = "Battery protection: test"
+    subentry = next(
+        sub for sub in entry.subentries.values() if sub.data["appliance"] == UPSTAIRS
+    )
+
+    with pytest.raises(HomeAssistantError):
+        await balancer.async_set_appliance_balancing(
+            subentry.subentry_id, enabled=False
+        )
+
+    assert world.of(UPSTAIRS) == [], world.calls
+    assert balancer.is_balanced(UPSTAIRS)
+
+
+async def test_a_timer_restore_that_raises_keeps_the_size_and_waits(
+    hass, world, clock, setup_balancer, monkeypatch
+):
+    """The cooldown timer remembers a failure as the meter path does."""
+    entry = await setup_balancer()
+    controller = balancer_of(hass, entry)._appliance_controller
+    controller.mark_appliance_balanced_off(UPSTAIRS, "test shed")
+    controller.set_expected_power_restoration(UPSTAIRS, 2000)
+
+    async def _raises(*_args: object, **_kwargs: object) -> bool:
+        msg = "cloud timeout"
+        raise HomeAssistantError(msg)
+
+    monkeypatch.setattr(controller, "turn_on_appliance_service", _raises)
+    await clock.advance(200)
+
+    assert await controller._turn_on_from_timer(UPSTAIRS, 2000, "test") is False
+    assert UPSTAIRS in controller.restore_failed
+    assert controller.get_expected_power_restoration(UPSTAIRS) == 2000
+    assert controller.is_in_cooldown(UPSTAIRS), "retried on the next reading"
+
+
+async def test_a_tank_seen_running_that_comes_back_shed_is_left_alone(
+    hass, world, clock, setup_balancer, register_shed_platform
+):
+    """Only what was never seen since setup is adopted: no switch on a return."""
+    register_shed_platform(UPSTAIRS, DOWNSTAIRS)
+    entry = await setup_balancer()
+    controller = balancer_of(hass, entry)._appliance_controller
+    await _tanks_drawing(hass)
+    hass.states.async_set(UPSTAIRS, "unavailable", {})
+    await hass.async_block_till_done()
+    hass.states.async_set(
+        UPSTAIRS,
+        "electric",
+        {"operation_list": ["electric", "off"], "load_shed": True},
+    )
+    await hass.async_block_till_done()
+
+    assert UPSTAIRS not in controller.get_balanced_off_appliances()

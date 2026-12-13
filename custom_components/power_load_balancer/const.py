@@ -129,6 +129,11 @@ SHED_VERIFY_GRACE_SECONDS = 45
 # to the cap, so the rungs above it are shed meanwhile. Retried on every
 # reading, one wedged device blocked the whole ladder.
 SHED_RETRY_SECONDS = 30
+
+# An over-budget shed is held off the house total at most this long when
+# neither the meter nor the appliance's own sensor shows it land. Longer, a
+# turn-off accepted but not obeyed hid a real overload from the next rung.
+SHED_LANDING_SECONDS = 20
 SHED_RETRY_MAX_SECONDS = 900
 POWER_TICK_SWEEP_SECONDS = 10
 

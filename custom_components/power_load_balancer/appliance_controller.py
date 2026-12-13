@@ -38,6 +38,7 @@ from .const import (
     POWER_DRAW_FIXED,
     POWER_DRAW_LEARN,
     POWER_DRAW_RATED,
+    RECORD_ONLY,
     REPEAT_SHED_COOLDOWN_CAP_SECONDS,
     REPEAT_SHED_RESET_SECONDS,
     REPEAT_SHED_WINDOW_SECONDS,
@@ -47,9 +48,9 @@ from .const import (
     RESTORE_SPACING_SECONDS,
     RESTORE_UNKNOWN_SIZE_FRACTION,
     SHED_AWARE_PLATFORMS,
+    SHED_LANDING_SECONDS,
     SHED_SIZE_BASIS_NOMINAL,
     SHED_STORE_SAVE_DELAY_SECONDS,
-    SHED_VERIFY_GRACE_SECONDS,
     appliance_control_issue_id,
 )
 from .context_logger import ContextLogger
@@ -117,6 +118,9 @@ class ApplianceController:
         self._restores_in_flight: dict[str, float] = {}
         self._restored_at: dict[str, float] = {}
         self._sheds_in_flight: dict[str, dict[str, Any]] = {}
+        # Appliances whose last restore failed: the next failure in a row is
+        # recorded, not notified. Shared by the meter path and the timer.
+        self.restore_failed: set[str] = set()
         self._cooldown_doublings: dict[str, int] = {}
         self.learner = DrawLearner()
         self.power_of: Callable[[str], float] = lambda _entity_id: 0.0
@@ -315,7 +319,11 @@ class ApplianceController:
         the doubling as it is.
         """
         restored_at = self._restored_at.pop(entity_id, None)
-        if restored_at is None or self.battery_hold:
+        if self.battery_hold:
+            return
+        if restored_at is None:
+            # Back on by someone else's hand, or never shed: no repeat.
+            self._cooldown_doublings.pop(entity_id, None)
             return
         on_for = monotonic() - restored_at
         if on_for < REPEAT_SHED_WINDOW_SECONDS:
@@ -414,7 +422,7 @@ class ApplianceController:
 
         Its draw is taken off the house total until the meter shows the
         drop, or a meter reading comes after its own sensor showed it, or
-        SHED_VERIFY_GRACE_SECONDS pass. The meter's next reading used to
+        SHED_LANDING_SECONDS pass. The meter's next reading used to
         replace the lowered estimate outright, so a reading taken before the
         appliance reacted shed the next rung as well.
         """
@@ -428,9 +436,9 @@ class ApplianceController:
             "dropped": False,
         }
 
-    def forget_shed_in_flight(self, entity_id: str) -> None:
-        """Drop the record of a shed in flight, say because it failed."""
-        self._sheds_in_flight.pop(entity_id, None)
+    def shed_in_flight(self) -> bool:
+        """Return True while an over-budget shed has not shown in the meter."""
+        return bool(self._sheds_in_flight)
 
     def _shed_landed(self, entity_id: str, power_of: Callable[[str], float]) -> bool:
         """Return True once an appliance's own sensor shows its shed."""
@@ -442,7 +450,7 @@ class ApplianceController:
         now = monotonic()
         total = 0.0
         for entity_id, hold in list(self._sheds_in_flight.items()):
-            if now - hold["since"] >= SHED_VERIFY_GRACE_SECONDS:
+            if now - hold["since"] >= SHED_LANDING_SECONDS:
                 self._sheds_in_flight.pop(entity_id, None)
                 continue
             if not hold["dropped"] and self._shed_landed(entity_id, power_of):
@@ -528,6 +536,7 @@ class ApplianceController:
             entity_id: Entity ID of the appliance.
 
         """
+        self.restore_failed.discard(entity_id)
         if self._balanced_off_appliances.pop(entity_id, None) is not None:
             self._schedule_save()
 
@@ -1394,7 +1403,20 @@ class ApplianceController:
         self.note_own_restore(entity_id)
         self.begin_restore(entity_id, expected_power)
         try:
-            restored = await self.turn_on_appliance_service(entity_id, reason)
+            restored = await self.turn_on_appliance_service(
+                entity_id,
+                reason,
+                problem_category=(
+                    RECORD_ONLY if entity_id in self.restore_failed else NOTIFY_PROBLEM
+                ),
+            )
+        except Exception:
+            _LOGGER.warning(
+                "Could not restore %s on its timer; trying again after its cooldown",
+                entity_id,
+                exc_info=entity_id not in self.restore_failed,
+            )
+            restored = False
         except BaseException:
             self.forget_own_restore(entity_id)
             raise
@@ -1403,7 +1425,9 @@ class ApplianceController:
         if not restored:
             self.forget_own_restore(entity_id)
             self.restart_cooldown(entity_id)
+            self.restore_failed.add(entity_id)
             return False
+        self.restore_failed.discard(entity_id)
         if self.battery_hold:
             # The battery fell to the cutoff while the turn-on was on its
             # way. The balancer turns the appliance off again when its state
@@ -1882,6 +1906,7 @@ class ApplianceController:
         self._restored_at.clear()
         self._cooldown_doublings.clear()
         self._sheds_in_flight.clear()
+        self.restore_failed.clear()
         self._last_restore_at = None
         self.battery_hold = None
 
