@@ -73,8 +73,10 @@ Production installs the fork through the Home Assistant Marketplace
 ## Current state and open items
 
 - Latest release: **v2.5.0** (2026-12-24: the supply input meter and the
-  fix for sheds landing together, both below). When this was written it
-  was not yet installed in production and had not run on hardware.
+  fix for sheds landing together, both below). Installed in production
+  that evening from the update entity (all 38 files sha256-equal to
+  the tag); it loads at the owner's next restart and has not run on
+  hardware.
   v2.2.2 was never
   released by itself, so the v2.3.0 notes cover both. Release
   notes on GitHub carry the per-version history; what follows is the shape
