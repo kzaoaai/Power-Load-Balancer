@@ -134,6 +134,12 @@ SHED_RETRY_SECONDS = 30
 # neither the meter nor the appliance's own sensor shows it land. Longer, a
 # turn-off accepted but not obeyed hid a real overload from the next rung.
 SHED_LANDING_SECONDS = 20
+
+# A drop this small, in engine units, is rounding and not a load: the room
+# left on a reading less what is already held can come out as 1e-16 instead
+# of 0. Held, it kept the count of an earlier shed alive under the next
+# real one, which then could not be seen landing until its time was up.
+SHED_HOLD_FLOOR = 1e-6
 SHED_RETRY_MAX_SECONDS = 900
 POWER_TICK_SWEEP_SECONDS = 10
 
