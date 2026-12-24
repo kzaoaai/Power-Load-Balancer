@@ -37,6 +37,24 @@
           "add_states": "Scrivi lo stato esattamente come lo riporta l'entità, maiuscole comprese, e premi Invia per ottenere un campo.",
           "budget_source_entity": "Un sensore, select o input select il cui stato sceglie il budget.",
           "budget_raise_delay_seconds": "Un budget più basso si applica subito; uno più alto attende questo tempo, così una fonte che torna per un attimo non riceve di nuovo gli apparecchi."
+        },
+        "sections": {
+          "supply_input_meter": {
+            "name": "Contatore d'ingresso della fonte",
+            "description": "Per una fonte con un proprio limite a monte di un inverter, come un generatore. Il suo budget viene confrontato con la corrente prelevata da essa; l'intera casa resta comunque sotto il limite di uscita dell'inverter.",
+            "data": {
+              "input_check": "Valuta queste fonti sulla corrente in ingresso",
+              "input_meter_states": "Fonti valutate sul loro ingresso",
+              "input_meter_sensor": "Sensore di corrente in ingresso",
+              "output_limit_amps": "Limite di uscita dell'inverter"
+            },
+            "data_description": {
+              "input_check": "Disattivato: ogni fonte è valutata sul contatore principale, come prima. Predefinito: disattivato.",
+              "input_meter_states": "Mentre è in uso una di queste fonti, il suo budget qui sopra viene confrontato con il sensore d'ingresso anziché con il contatore principale. Predefinito: nessuna.",
+              "input_meter_sensor": "La corrente prelevata dalla fonte stessa, in ampere. Se non si può leggere, si confronta invece l'intera casa con il budget e il problema viene notificato una volta. Predefinito: nessuno.",
+              "output_limit_amps": "Il massimo che l'intera casa può assorbire mentre è in uso una di quelle fonti. Deve essere superiore al budget di ciascuna. Predefinito: nessuno."
+            }
+          }
         }
       }
     },
@@ -47,7 +65,14 @@
       "source_entity_required": "Scegli l'entità che il budget segue, oppure imposta il budget come fisso.",
       "main_sensor_not_current": "Quando si misura la corrente, il sensore principale deve misurare una corrente (A o mA).",
       "main_sensor_not_power": "Quando si misura la potenza, il sensore principale deve misurare una potenza (W o VA). Per usare un sensore di corrente, imposta Misura in su Corrente.",
-      "budget_too_large": "In ampere il budget non può superare 1000 A."
+      "budget_too_large": "In ampere il budget non può superare 1000 A.",
+      "input_meter_required": "Scegli il sensore di corrente in ingresso, oppure disattiva il controllo sull'ingresso.",
+      "input_meter_is_main": "Questo è il contatore principale. Scegli il sensore che legge solo l'ingresso della fonte.",
+      "input_meter_not_current": "Il sensore d'ingresso deve misurare una corrente (A o mA).",
+      "input_states_required": "Scegli almeno una fonte da valutare sul suo ingresso, oppure disattiva il controllo sull'ingresso.",
+      "input_state_needs_budget": "Inserisci un budget per ogni fonte valutata sul suo ingresso.",
+      "output_limit_required": "Inserisci il limite di uscita dell'inverter.",
+      "output_limit_too_low": "Il limite di uscita dell'inverter deve essere superiore al budget di ogni fonte valutata sul suo ingresso."
     }
   },
   "config_subentries": {
@@ -120,13 +145,22 @@
     "step": {
       "init": {
         "title": "Power Load Balancer",
-        "description": "Gli apparecchi sono elencati nella pagina dell'integrazione: aggiungine uno con **Aggiungi apparecchio**, modifica o elimina ciascuno dalla sua riga, e attiva o disattiva il bilanciamento dal suo interruttore **Bilanciamento del carico**.",
+        "description": "Gli apparecchi sono elencati nella pagina dell'integrazione: aggiungine uno con **Aggiungi apparecchio**, modifica o elimina ciascuno dalla sua riga, e attiva o disattiva il bilanciamento dal suo interruttore **Bilanciamento del carico**.\n\n{changes} Salva e chiudi memorizza tutte le pagine e ricarica il bilanciatore una sola volta; Home Assistant non viene riavviato.",
         "menu_options": {
           "edit_main_sensor": "Impostazioni principali",
+          "budget_states": "Budget per fonte",
           "edit_notifications": "Notifiche",
           "battery": "Protezione batteria",
           "appliances": "Apparecchi e ordine di distacco",
-          "finish": "Salva"
+          "finish": "Salva e chiudi"
+        },
+        "menu_option_descriptions": {
+          "edit_main_sensor": "Contatore, tensione, budget iniziale, attesa, distacco per carico prolungato",
+          "budget_states": "L'entità che indica la fonte, un budget per ciascuno dei suoi stati e quali fonti sono valutate sul proprio ingresso",
+          "edit_notifications": "Quali eventi avvisano, e dove",
+          "battery": "Tiene tutto spento quando la batteria è scarica",
+          "appliances": "Importanza e attesa di ogni apparecchio",
+          "finish": "Memorizza tutte le pagine e ricarica il bilanciatore una sola volta"
         }
       },
       "edit_main_sensor": {
@@ -135,7 +169,6 @@
           "voltage_sensor": "Sensore di tensione degli apparecchi (facoltativo)",
           "fallback_voltage": "Tensione di riserva",
           "main_power_sensor": "Sensore di potenza principale",
-          "budget_mode": "Budget di potenza",
           "power_budget_watt": "Budget (W o VA come il contatore, o A quando si misura la corrente)",
           "cooldown_seconds": "Tempo di attesa (secondi)",
           "sustained_shedding_enabled": "Abilita la riduzione per carico prolungato",
@@ -145,8 +178,7 @@
         "description": "Modifica il sensore di potenza principale, il budget di potenza e le impostazioni di attesa.{note}",
         "title": "Modifica impostazioni sensore principale",
         "data_description": {
-          "budget_mode": "Fisso mantiene un solo budget. Variabile segue un'altra entità, ad esempio un sensore che indica la fonte che alimenta la casa, con un budget per ciascuno dei suoi stati; la scegli e li imposti nella pagina successiva.",
-          "power_budget_watt": "Con un budget variabile, è il budget all'avvio e mentre la sorgente riporta uno stato senza un budget proprio.",
+          "power_budget_watt": "Il budget all'avvio e mentre la sorgente riporta uno stato senza un budget proprio. Senza un'entità che indica la fonte (vedi Budget per fonte) è l'unico budget, fisso.",
           "measure_unit": "La potenza (W o VA) è la scelta predefinita. La corrente (A) è adatta a un'alimentazione limitata da interruttori: il loro limite resta lo stesso per quanto cali la tensione di rete. Il cambio converte i budget a 230 V e mostra di nuovo questa pagina.",
           "main_power_sensor": "Tutto ciò che l'alimentazione porta: un sensore di potenza (W o VA) quando si misura la potenza, un sensore di corrente (A) quando si misura la corrente.",
           "voltage_sensor": "La tensione che arriva agli apparecchi, usata per trasformare i loro watt in ampere. In una casa alimentata da un inverter, la sua tensione di uscita. Le letture sotto 100 V o sopra 300 V vengono ignorate.",
@@ -166,11 +198,11 @@
       },
       "appliances": {
         "title": "Apparecchi e ordine di distacco",
-        "description": "Il bilanciatore spegne gli apparecchi dall'alto verso il basso di questa tabella e li riaccende dal basso verso l'alto, così il più importante torna per primo. Si spegne prima chi ha l'importanza più bassa; a parità di importanza vale l'ordine in cui gli apparecchi sono stati aggiunti. Un trattino indica un apparecchio con il bilanciamento disattivato: il bilanciatore non lo spegne mai. L'attesa è il tempo minimo che un apparecchio resta spento dopo il distacco; un valore in grassetto è quello dell'apparecchio, impostato nella sua **Riconfigura** nella pagina dell'integrazione, gli altri seguono le **Impostazioni principali**.\n\n| Ordine | Apparecchio | Importanza | Attesa |\n|:-:|:--|:-:|:-:|\n{rows}\n\nCambia un'importanza qui sotto e invia per vedere il nuovo ordine; invia senza cambiare nulla per tornare indietro. Nulla viene salvato finché non scegli **Salva**, che applica tutte le modifiche con un solo ricaricamento."
+        "description": "Il bilanciatore spegne gli apparecchi dall'alto verso il basso di questa tabella e li riaccende dal basso verso l'alto, così il più importante torna per primo. Si spegne prima chi ha l'importanza più bassa; a parità di importanza vale l'ordine in cui gli apparecchi sono stati aggiunti. Un trattino indica un apparecchio con il bilanciamento disattivato: il bilanciatore non lo spegne mai. L'attesa è il tempo minimo che un apparecchio resta spento dopo il distacco; un valore in grassetto è quello dell'apparecchio, impostato nella sua **Riconfigura** nella pagina dell'integrazione, gli altri seguono le **Impostazioni principali**.\n\n| Ordine | Apparecchio | Importanza | Attesa |\n|:-:|:--|:-:|:-:|\n{rows}\n\nCambia un'importanza qui sotto e invia per vedere il nuovo ordine; invia senza cambiare nulla per tornare indietro. Nulla viene salvato finché non scegli **Salva e chiudi**, che applica tutte le modifiche con un solo ricaricamento."
       },
       "budget_states": {
-        "title": "Budget variabile",
-        "description": "Scegli l'entità il cui stato decide il budget e premi Invia per elencarne gli stati, poi inserisci il budget per ciascuno. Lascia vuoto uno stato per mantenere il budget attuale mentre è riportato. Il budget fisso, {budget}, è il punto di partenza. Scegliendo un'altra entità i budget ripartono da zero.",
+        "title": "Budget per fonte",
+        "description": "Scegli l'entità il cui stato decide il budget e premi Invia per elencarne gli stati, poi inserisci il budget per ciascuno. Lascia vuota l'entità per avere un solo budget fisso, quello delle Impostazioni principali. Lascia vuoto uno stato per mantenere il budget attuale mentre è riportato. Il budget delle Impostazioni principali, {budget}, è il punto di partenza. Scegliendo un'altra entità i budget ripartono da zero.",
         "data": {
           "add_states": "Aggiungi stati non elencati",
           "budget_source_entity": "Sorgente del budget",
@@ -180,6 +212,24 @@
           "add_states": "Scrivi lo stato esattamente come lo riporta l'entità, maiuscole comprese, e premi Invia per ottenere un campo.",
           "budget_source_entity": "Un sensore, select o input select il cui stato sceglie il budget.",
           "budget_raise_delay_seconds": "Un budget più basso si applica subito; uno più alto attende questo tempo, così una fonte che torna per un attimo non riceve di nuovo gli apparecchi."
+        },
+        "sections": {
+          "supply_input_meter": {
+            "name": "Contatore d'ingresso della fonte",
+            "description": "Per una fonte con un proprio limite a monte di un inverter, come un generatore. Il suo budget viene confrontato con la corrente prelevata da essa; l'intera casa resta comunque sotto il limite di uscita dell'inverter.",
+            "data": {
+              "input_check": "Valuta queste fonti sulla corrente in ingresso",
+              "input_meter_states": "Fonti valutate sul loro ingresso",
+              "input_meter_sensor": "Sensore di corrente in ingresso",
+              "output_limit_amps": "Limite di uscita dell'inverter"
+            },
+            "data_description": {
+              "input_check": "Disattivato: ogni fonte è valutata sul contatore principale, come prima. Predefinito: disattivato.",
+              "input_meter_states": "Mentre è in uso una di queste fonti, il suo budget qui sopra viene confrontato con il sensore d'ingresso anziché con il contatore principale. Predefinito: nessuna.",
+              "input_meter_sensor": "La corrente prelevata dalla fonte stessa, in ampere. Se non si può leggere, si confronta invece l'intera casa con il budget e il problema viene notificato una volta. Predefinito: nessuno.",
+              "output_limit_amps": "Il massimo che l'intera casa può assorbire mentre è in uso una di quelle fonti. Deve essere superiore al budget di ciascuna. Predefinito: nessuno."
+            }
+          }
         }
       },
       "battery": {
@@ -201,11 +251,17 @@
       "notify_service_required": "Scegli almeno un dispositivo da avvisare, oppure imposta quegli eventi su “Notifica in Home Assistant”.",
       "valid_budget_required": "Inserisci un budget maggiore di zero.",
       "budget_map_required": "Inserisci un budget per almeno uno stato.",
-      "source_entity_required": "Scegli l'entità che il budget segue, oppure imposta il budget come fisso.",
       "main_sensor_not_current": "Quando si misura la corrente, il sensore principale deve misurare una corrente (A o mA).",
       "main_sensor_not_power": "Quando si misura la potenza, il sensore principale deve misurare una potenza (W o VA). Per usare un sensore di corrente, imposta Misura in su Corrente.",
       "budget_too_large": "In ampere il budget non può superare 1000 A.",
-      "battery_entity_required": "Scegli il sensore del livello della batteria, oppure disattiva la protezione batteria."
+      "battery_entity_required": "Scegli il sensore del livello della batteria, oppure disattiva la protezione batteria.",
+      "input_meter_required": "Scegli il sensore di corrente in ingresso, oppure disattiva il controllo sull'ingresso.",
+      "input_meter_is_main": "Questo è il contatore principale. Scegli il sensore che legge solo l'ingresso della fonte.",
+      "input_meter_not_current": "Il sensore d'ingresso deve misurare una corrente (A o mA).",
+      "input_states_required": "Scegli almeno una fonte da valutare sul suo ingresso, oppure disattiva il controllo sull'ingresso.",
+      "input_state_needs_budget": "Inserisci un budget per ogni fonte valutata sul suo ingresso.",
+      "output_limit_required": "Inserisci il limite di uscita dell'inverter.",
+      "output_limit_too_low": "Il limite di uscita dell'inverter deve essere superiore al budget di ogni fonte valutata sul suo ingresso."
     }
   },
   "entity": {

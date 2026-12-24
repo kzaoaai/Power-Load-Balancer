@@ -8,6 +8,7 @@ appliance control, and automatic load balancing based on a configured power budg
 from __future__ import annotations
 
 import logging
+import math
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any
 
@@ -63,14 +64,19 @@ from .const import (
     CONF_COOLDOWN_SECONDS,
     CONF_CURRENT_SENSOR,
     CONF_FALLBACK_VOLTAGE,
+    CONF_INPUT_CHECK,
+    CONF_INPUT_METER_SENSOR,
+    CONF_INPUT_METER_STATES,
     CONF_MAIN_POWER_SENSOR,
     CONF_MEASURE_UNIT,
+    CONF_OUTPUT_LIMIT_AMPS,
     CONF_POWER_BUDGET_WATT,
     CONF_POWER_SENSORS,
     CONF_SUSTAINED_DURATION_SECONDS,
     CONF_SUSTAINED_ENABLED,
     CONF_SUSTAINED_THRESHOLD_PERCENT,
     CONF_VOLTAGE_SENSOR,
+    CURRENT_UNITS,
     DEFAULT_BATTERY_CUTOFF_PERCENT,
     DEFAULT_BUDGET_RAISE_DELAY_SECONDS,
     DEFAULT_COOLDOWN_SECONDS,
@@ -120,6 +126,7 @@ from .notify_channels import (
     resolve_notify_services,
 )
 from .power_monitor import PowerMonitor
+from .shed_landing import LandingHolds
 from .units import UnitModel
 
 _LOGGER = logging.getLogger(__name__)
@@ -282,6 +289,18 @@ class PowerLoadBalancer:
         self._budget_raise_target: float | None = None
         self._budget_raise_due: str | None = None
         self._budget_raise_state = ""
+        self._input_sensor: str | None = None
+        self._input_states: frozenset[str] = frozenset()
+        self._output_limit = 0.0
+        self._input_unsub: Callable[[], None] | None = None
+        self._input_pass_handle: asyncio.Handle | None = None
+        self._deferred_pass_wanted = False
+        self._input_holds = LandingHolds()
+        self._input_owed: dict[str, tuple[float, float]] = {}
+        self._input_seen = False
+        self._input_lost = False
+        self._input_lost_announced = False
+        self._configure_input_meter(config_data)
         self._battery_entity: str | None = (
             config_data.get(CONF_BATTERY_ENTITY) or None
             if config_data.get(CONF_BATTERY_PROTECTION)
@@ -597,6 +616,11 @@ class PowerLoadBalancer:
                 self.hass, list(current_sensors), self._handle_current_sensor_change
             )
 
+        if self._input_sensor is not None:
+            self._input_unsub = async_track_state_change_event(
+                self.hass, self._input_sensor, self._handle_input_meter_change
+            )
+
         if self._budget_source_entity and self._budget_source_map:
             self._budget_source_unsub = async_track_state_change_event(
                 self.hass,
@@ -655,7 +679,7 @@ class PowerLoadBalancer:
         if power_sensor is None:
             return
         self._power_monitor.refresh_readings(power_sensor)
-        self.async_check_and_balance()
+        self._request_pass()
 
     @callback
     def _handle_budget_source_change(self, event: Any) -> None:
@@ -698,13 +722,20 @@ class PowerLoadBalancer:
         """
         source = self._appliance_controller.budget_source
         target = self._budget_raise_target
-        return {
+        attributes: dict[str, Any] = {
             "budget_source": source.get("state") if source else None,
             "pending_raise_to": (
                 round(self._units.to_display(target), 1) if target is not None else None
             ),
             "raise_due_at": self._budget_raise_due,
         }
+        if self._input_sensor is not None:
+            # Only where a supply input meter is set up: every other
+            # install keeps the attributes it had.
+            attributes["judged_on"] = (
+                "supply input" if self._input_judgement() is not None else "whole house"
+            )
+        return attributes
 
     def _apply_source_budget(self, source_state: str, *, immediate: bool) -> None:
         """
@@ -727,13 +758,12 @@ class PowerLoadBalancer:
 
         if target == self._power_budget:
             self._cancel_budget_raise()
-            self._note_source_in_force(source_state)
+            self._take_supply(source_state)
             return
 
         if immediate or target < self._power_budget or self._budget_raise_delay <= 0:
             self._cancel_budget_raise()
-            self.set_power_budget(target)
-            self._note_source_in_force(source_state)
+            self._take_supply(source_state, target)
             return
 
         if self._budget_raise_unsub is not None and self._budget_raise_target == target:
@@ -749,8 +779,7 @@ class PowerLoadBalancer:
             self._budget_raise_unsub = None
             self._budget_raise_target = None
             self._budget_raise_due = None
-            self.set_power_budget(target)
-            self._note_source_in_force(self._budget_raise_state)
+            self._take_supply(self._budget_raise_state, target)
 
         self._budget_raise_unsub = async_call_later(
             self.hass, self._budget_raise_delay, _raise
@@ -759,6 +788,28 @@ class PowerLoadBalancer:
         due = dt.utcnow() + timedelta(seconds=self._budget_raise_delay)
         self._budget_raise_due = due.replace(microsecond=0).isoformat()
         self._refresh_budget_entity()
+
+    def _take_supply(self, source_state: str, target: float | None = None) -> None:
+        """
+        Put a supply's budget in force, if it brings one, and note the supply.
+
+        In the order this always had: the budget, then the supply. With a
+        supply input meter set up, the pass the budget asks for runs after
+        both (`_request_pass`), so it already judges the reading that
+        belongs to the new supply. A change of supply that changes no
+        budget asks for a pass of its own when it changes which reading
+        is judged: two supplies can share a budget and be judged
+        differently.
+        """
+        judged_on_input = self._on_input
+        if target is not None:
+            self.set_power_budget(target)
+        self._note_source_in_force(source_state)
+        if (
+            judged_on_input != self._on_input
+            and self._main_power_sensor_unsub is not None
+        ):
+            self._request_pass()
 
     def register_budget_entity(self, entity: Any) -> None:
         """Register the budget number entity so it shows source-driven changes."""
@@ -1031,7 +1082,7 @@ class PowerLoadBalancer:
             category=NOTIFY_RESTORE,
         )
         if rebalance:
-            self.async_check_and_balance()
+            self._request_pass()
         else:
             self._refresh_pending_sensor()
 
@@ -1100,6 +1151,9 @@ class PowerLoadBalancer:
         )
         if self._budget_source_entity:
             tracked.append((self._budget_source_entity, "budget_source"))
+        if self._input_sensor:
+            # Dead, it only widens what is judged to the whole house.
+            tracked.append((self._input_sensor, "input_meter_sensor"))
         if self._battery_entity:
             # A dead battery sensor neither trips nor ends a hold.
             tracked.append((self._battery_entity, "battery_sensor"))
@@ -1410,6 +1464,7 @@ class PowerLoadBalancer:
 
             for listener in (
                 "_budget_source_unsub",
+                "_input_unsub",
                 "_voltage_unsub",
                 "_current_sensors_unsub",
                 "_battery_unsub",
@@ -1420,6 +1475,8 @@ class PowerLoadBalancer:
                     unsub()
                     setattr(self, listener, None)
             self._cancel_budget_raise()
+            self._cancel_input_pass()
+            self._forget_input_sheds()
             self._budget_entity = None
 
             self._enabled = False
@@ -1592,7 +1649,7 @@ class PowerLoadBalancer:
 
         # Act on the new budget now rather than at the next meter reading.
         if self._main_power_sensor_unsub is not None:
-            self.async_check_and_balance()
+            self._request_pass()
 
     def skip_next_reload(self) -> None:
         """
@@ -1708,7 +1765,7 @@ class PowerLoadBalancer:
                     self._power_monitor.get_total_house_power(),
                     self._measured_power_for_appliance,
                 )
-            self.async_check_and_balance()
+            self._request_pass()
 
         await self._power_monitor.handle_power_sensor_state_change(
             event, _after_reading
@@ -1755,7 +1812,7 @@ class PowerLoadBalancer:
         elif not is_now_active and was_active:
             self._handle_appliance_turn_off(entity_id)
 
-        self.async_check_and_balance()
+        self._request_pass()
 
     async def _handle_appliance_turn_on(
         self, entity_id: str, *, veto: bool = True
@@ -1818,16 +1875,16 @@ class PowerLoadBalancer:
                         entity_id,
                         reason=(
                             "turn-on vetoed: load "
-                            f"{self._units.fmt(self.get_total_house_power())} plus "
+                            f"{self._load_text(self.get_total_house_power())} plus "
                             f"{self._units.fmt(power_to_add)} would exceed the "
                             f"effective budget of "
-                            f"{self._units.fmt(self.effective_budget)}"
+                            f"{self._limit_text(against_full=False)}"
                         ),
                     )
                     return
 
                 self._power_monitor.update_power_estimates(sensor_config, power_to_add)
-                self.async_check_and_balance()
+                self._request_pass()
                 break
 
     def _handle_appliance_turn_off(self, entity_id: str) -> None:
@@ -1841,19 +1898,478 @@ class PowerLoadBalancer:
             self._power_monitor.remove_sensor_power(sensor_id)
 
     @callback
-    def get_total_house_power(self) -> float:
+    def get_total_house_power(self, *, against_full: bool = False) -> float:
         """
-        Return the house total from the main meter, less sheds still landing.
+        Return the load the budget is compared with, less sheds still landing.
+
+        The main meter's house total, or, while the supply in force is one
+        judged on its own input, the reading `_judged_load` builds from the
+        two meters. `against_full` asks for the one to compare with the
+        full budget (the over-budget test); the default is the one for the
+        effective budget (sustained load, restores, the turn-on veto). The
+        two differ only while a supply is judged on its input.
 
         A shed sent is not in the meter until the appliance has reacted and
         the meter has reported again; counted meanwhile, one over-budget
         moment shed a second appliance that was not needed.
         """
-        return self._power_monitor.get_total_house_power() - (
-            self._appliance_controller.shed_pending_power(
-                self._measured_power_for_appliance
-            )
+        return self._judged_load(
+            self._power_monitor.get_total_house_power() - self._shed_pending(),
+            against_full=against_full,
         )
+
+    def _shed_pending(self) -> float:
+        """Return the draw of over-budget sheds the meter does not show yet."""
+        return self._appliance_controller.shed_pending_power(
+            self._measured_power_for_appliance
+        )
+
+    @callback
+    def _restore_load(self) -> float:
+        """
+        Return the load a restore has to fit beside.
+
+        The judged load, but only while the source entity names, right
+        now, the supply whose budget is in force and no raise is waiting.
+        Otherwise that supply may simply have dropped out for a moment
+        (the entity names another, or reads unknown, or the start is
+        still running on the saved supply). Its input reads nothing
+        meanwhile, which would look like room for every appliance it had
+        shed, each to be shed again when it returns. Such a restore is
+        sized against the whole house, as all were before supplies could
+        be judged on their input. Sheds and the turn-on veto stay on the
+        judged load: the whole house against a generator's budget is the
+        false shed this exists to end.
+
+        Nor does a restore take credit for a shed still landing on the
+        input. That hold has only the reading to go by and can stand
+        for more than is still to come off (a load that arrived under
+        it, another shed's landing), and room that is not there would
+        bring an appliance back to be shed again. The input as it
+        reads is never less than it will be, so this only waits, for
+        SHED_LANDING_SECONDS at most.
+        """
+        if self._input_sensor is not None and (
+            self._budget_raise_unsub is not None or not self._supply_named_now()
+        ):
+            return self._power_monitor.get_total_house_power() - self._shed_pending()
+        return self._judged_load(
+            self._power_monitor.get_total_house_power() - self._shed_pending(),
+            against_full=False,
+            input_hold=False,
+        )
+
+    def _supply_named_now(self) -> bool:
+        """Return whether the source entity names the supply in force right now."""
+        source = self._appliance_controller.budget_source
+        if not source or not self._budget_source_entity:
+            return False
+        state = self.hass.states.get(self._budget_source_entity)
+        return state is not None and state.state == source.get("state")
+
+    def _configure_input_meter(self, config_data: dict[str, Any]) -> None:
+        """
+        Take the supply input meter from the configuration, if it is usable.
+
+        Anything missing or contradictory leaves it off, and the balancer
+        then judges every supply on the main meter as it always did: the
+        feature switched off, power mode, no budget source, no sensor, the
+        main meter picked as its own input (which would judge the whole
+        house while claiming otherwise), no judged supply that has a
+        budget, or no output limit.
+        """
+        if not self._units.current_mode or not config_data.get(CONF_INPUT_CHECK):
+            return
+        sensor = config_data.get(CONF_INPUT_METER_SENSOR)
+        states = config_data.get(CONF_INPUT_METER_STATES)
+        limit = config_data.get(CONF_OUTPUT_LIMIT_AMPS)
+        judged = frozenset(
+            state
+            for state in (states if isinstance(states, list) else [])
+            if isinstance(state, str) and state in self._budget_source_map
+        )
+        problem = None
+        if not self._budget_source_entity:
+            # A fixed budget: nothing names a supply. Kept for when one does.
+            return
+        if not isinstance(sensor, str) or not sensor:
+            problem = "no input current sensor is set"
+        elif sensor == self._main_power_sensor_entity_id:
+            problem = "its sensor is the main meter itself"
+        elif not judged:
+            problem = "none of its supplies has a budget"
+        elif (
+            isinstance(limit, bool)
+            or not isinstance(limit, int | float)
+            or not math.isfinite(limit)
+            or limit <= 0
+        ):
+            problem = "no output limit is set"
+        if problem is not None:
+            _LOGGER.warning(
+                "The supply input meter is switched on but not used: %s. "
+                "Every supply is judged on the main meter",
+                problem,
+            )
+            return
+        self._input_sensor = sensor
+        self._input_states = judged
+        self._output_limit = self._units.budget(float(limit))
+
+    @property
+    def _on_input(self) -> bool:
+        """
+        Return whether the supply whose budget is in force is judged on its input.
+
+        Read from the supply in force, never from what the source entity
+        says now: while a raise waits, the budget is still the previous
+        supply's, and so is the reading it is compared with. Following
+        the live name would compare the whole house with a generator's
+        budget for the length of every raise delay.
+        """
+        if self._input_sensor is None:
+            return False
+        source = self._appliance_controller.budget_source
+        return (
+            bool(source)
+            and source.get("entity_id") == self._budget_source_entity
+            and source.get("state") in self._input_states
+        )
+
+    def _input_reading(self) -> float | None:
+        """
+        Return the current taken from the supply, in engine units, or None.
+
+        Read when asked, never kept: a kept value would have to be moved
+        with every shed and restore, and nothing would correct it while
+        the input sits at one value. None for a sensor that is missing,
+        unknown, unavailable, not a finite number or silent for
+        METER_STALE_SECONDS, the tests the main meter gets, and for one
+        that does not say it measures current. The main meter may come
+        without a unit and is then taken in the mode's own; this one
+        may not: the options flow lets a sensor through that is down
+        and shows no unit yet, and 1500 W read as 1500 A would shed
+        every appliance. A reading a hair under zero is no current.
+        """
+        if self._input_sensor is None:
+            return None
+        state = self.hass.states.get(self._input_sensor)
+        if state is None or state.state in ("unknown", "unavailable"):
+            return None
+        try:
+            value = float(state.state)
+        except (TypeError, ValueError):
+            return None
+        if (
+            not math.isfinite(value)
+            or state.attributes.get("unit_of_measurement") not in CURRENT_UNITS
+            or wall_time() - state.last_reported_timestamp > METER_STALE_SECONDS
+        ):
+            return None
+        return max(0.0, self._units.meter(value, state))
+
+    def _input_misreports(self) -> bool:
+        """Return whether the input sensor reports a number that is no current."""
+        state = self.hass.states.get(self._input_sensor or "")
+        if state is None or state.state in ("unknown", "unavailable"):
+            return False
+        try:
+            value = float(state.state)
+        except (TypeError, ValueError):
+            return False
+        return (
+            math.isfinite(value)
+            and state.attributes.get("unit_of_measurement") not in CURRENT_UNITS
+        )
+
+    def _input_judgement(self) -> tuple[float, float] | None:
+        """
+        Return the input reading and the room up to the output limit, or None.
+
+        None means the whole house is judged against the budget: the
+        supply in force is not one judged on its input, its sensor cannot
+        be read, or the budget has reached the output limit (typed on the
+        budget number). A budget typed that high is a person asking for
+        more than the limit, and it is their figure that then stands.
+        The room is the output limit less the budget, in engine units.
+        """
+        if not self._on_input:
+            return None
+        room = self._output_limit - self._power_budget
+        if self._power_budget <= 0 or room <= 0:
+            return None
+        reading = self._input_reading()
+        if reading is None:
+            return None
+        return reading, room
+
+    def _room(self, room: float, *, against_full: bool) -> float:
+        """Return the room for the full budget, or scaled for the effective one."""
+        if against_full:
+            return room
+        return room * self.effective_budget / self._power_budget
+
+    def _judged_load(
+        self, main: float, *, against_full: bool, input_hold: bool = True
+    ) -> float:
+        """
+        Return the one number the budget in force is compared with.
+
+        Two limits hold while a supply is judged on its input: the
+        current taken from it stays under its budget, and the whole
+        house under the output limit. The main meter less the room
+        between the two reaches the budget exactly when the whole house
+        reaches the output limit, so the larger of that and the input
+        reading is over the budget when either limit is passed, and the
+        headroom left under the budget is the smaller of the two real
+        ones. The engine, the restore fit and the shed hold go on
+        working with one reading and one budget.
+
+        Against the effective budget the room is scaled by the same
+        percentage, so the sustained rule arms at that percentage of
+        each limit. A shed or a restore of X moves the number by at
+        most X.
+
+        `input_hold=False` leaves a shed still landing on the input in
+        the reading: what a restore is sized on (`_restore_load`).
+        """
+        judgement = self._input_judgement()
+        if judgement is None:
+            return main
+        reading, room = judgement
+        if input_hold:
+            reading -= self._input_shed_pending(reading)
+        return max(reading, main - self._room(room, against_full=against_full))
+
+    def _note_input_shed(self, entity_id: str, expected_drop: float) -> None:
+        """
+        Hold a shed's drop off the input reading until the input shows it.
+
+        The controller's hold covers the main meter and ends on the main
+        meter's evidence. Where the two meters report apart, the main
+        meter can show a shed while the input still reads what it did
+        before it, and that old reading, over the budget, shed a second
+        appliance. So the input gets holds of its own, judged by the
+        same rule as the main meter's (`LandingHolds`) on its own
+        readings. A drop of 0 forgets the hold, as it does for the main
+        meter.
+
+        A shed sent while the input cannot be read is owed its hold
+        (`_input_owed`) and gets it at the input's next reading: that
+        reading can be from before the appliance reacted, and with
+        nothing held it shed one more appliance. The cost: where that
+        reading already shows the shed, the hold never sees it land. It
+        stands for what is left of its time and takes the drop off
+        readings that no longer include it.
+        """
+        self._input_holds.forget(entity_id)
+        self._input_owed.pop(entity_id, None)
+        if expected_drop <= 0 or not self._on_input:
+            return
+        reading = self._input_reading()
+        if reading is None:
+            self._input_owed[entity_id] = (float(expected_drop), monotonic())
+            return
+        self._hold_on_input(entity_id, float(expected_drop), reading, monotonic())
+
+    def _forget_input_sheds(self) -> None:
+        """Forget every shed held, or owed a hold, on the input."""
+        self._input_holds.clear()
+        self._input_owed.clear()
+
+    def _hold_on_input(
+        self, entity_id: str, drop: float, reading: float, since: float
+    ) -> None:
+        """
+        Hold a drop off the input, counted from this reading.
+
+        No larger than what the input carries beyond what is already
+        held: the input cannot fall further than that, and a larger hold
+        would hide a load that arrives on it meanwhile.
+        """
+        held = min(drop, reading - self._input_shed_pending(reading))
+        self._input_holds.add(entity_id, held, reading, since)
+
+    def _input_shed_pending(self, reading: float) -> float:
+        """
+        Return the draw of sheds sent that the input reading does not show yet.
+
+        The input has no reading handler of its own, so each look hands
+        the holds the reading it is given: how far it stands below the
+        level they are counted from, and their end once that covers
+        them. The rule and its reasons are `LandingHolds`'. A shed owed
+        its hold gets it here first, with the age it has: one owed for
+        SHED_LANDING_SECONDS is past its time and goes at once.
+        """
+        now = monotonic()
+        owed, self._input_owed = self._input_owed, {}
+        for entity_id, (drop, since) in owed.items():
+            self._hold_on_input(entity_id, drop, reading, since)
+        self._input_holds.observe(reading, now)
+        return self._input_holds.pending(now)
+
+    def _output_binds(self, *, against_full: bool) -> bool:
+        """
+        Return whether the whole house, not the input, is nearer its limit.
+
+        On the two terms the judged load compares, each less the shed
+        still landing on it. On the raw readings a shed for the input
+        was recorded as one for the output limit while an earlier shed
+        was still on its way off the main meter.
+        """
+        judgement = self._input_judgement()
+        if judgement is None:
+            return False
+        reading, room = judgement
+        main = self._power_monitor.get_total_house_power() - self._shed_pending()
+        return main - self._room(
+            room, against_full=against_full
+        ) > reading - self._input_shed_pending(reading)
+
+    def _load_text(self, total: float, *, judged: float | None = None) -> str:
+        """
+        Return the load as a text says it.
+
+        The figure itself, or both real currents while a supply is judged
+        on its input: the judged number can be the main meter less the
+        room, which is no current anybody can check against a meter.
+        `judged` puts that number in front all the same, for the one line
+        that says the load is back under the budget: the meters can still
+        read above it then, with a shed on its way.
+        """
+        judgement = self._input_judgement()
+        if judgement is None:
+            return self._units.fmt(total)
+        readings = (
+            f"supply input {self._units.fmt(judgement[0])}, whole house "
+            f"{self._units.fmt(self._power_monitor.get_total_house_power())}"
+        )
+        if judged is None:
+            return readings
+        return f"{self._units.fmt(judged)} judged ({readings})"
+
+    def _limit_text(self, *, against_full: bool) -> str:
+        """Return the budget a text names, with the output limit while it counts."""
+        budget = self._power_budget if against_full else self.effective_budget
+        judgement = self._input_judgement()
+        if judgement is None:
+            return self._units.fmt(budget)
+        limit = budget + self._room(judgement[1], against_full=against_full)
+        return f"{self._units.fmt(budget)} (output limit {self._units.fmt(limit)})"
+
+    @callback
+    def _request_pass(self) -> None:
+        """
+        Run the balance pass an event asks for: now, or once its batch is in.
+
+        With a supply input meter set up, the budget is judged on up to
+        three entities one integration writes one after another: the input,
+        the main meter and the name of the supply. A pass run from inside
+        one of those writes pairs it with the previous poll's values of the
+        others. A generator that had dropped out read as room for a restore
+        (input 0, the supply not renamed yet), and a main meter showing a
+        shed beside the input from before it shed a second appliance. So a
+        pass waits for the end of the current loop turn, and several asks
+        in one turn make one pass. This is no delay in time. Without an
+        input meter the pass runs at once, as it always has.
+
+        An appliance's own state change asks the same way: an appliance
+        entity can be written from inside that same batch (a template
+        that follows one of the inverter's sensors). Only the timers
+        still run their pass themselves; a timer is a loop callback of
+        its own and cannot fire inside a batch.
+        """
+        if self._input_sensor is None:
+            self.async_check_and_balance()
+            return
+        self._deferred_pass_wanted = True
+        self._schedule_deferred_pass()
+
+    def _schedule_deferred_pass(self) -> None:
+        """Arm the one pass that runs at the end of this loop turn."""
+        if self._input_pass_handle is None:
+            self._input_pass_handle = self.hass.loop.call_soon(self._run_deferred_pass)
+
+    @callback
+    def _handle_input_meter_change(self, _event: Any) -> None:
+        """
+        Look again when the supply input moves on its own.
+
+        The input can rise with the main meter standing still (a cloud
+        hands the house from the panels to the generator), and the main
+        meter then sends no event. Whether the supply in force is one
+        judged on its input is asked when the pass runs, not here: the
+        supply may be renamed later in this same batch.
+        """
+        self._schedule_deferred_pass()
+
+    def _cancel_input_pass(self) -> None:
+        """Drop a pass waiting for the end of the loop turn, if one waits."""
+        self._deferred_pass_wanted = False
+        if self._input_pass_handle is not None:
+            self._input_pass_handle.cancel()
+            self._input_pass_handle = None
+
+    @callback
+    def _run_deferred_pass(self) -> None:
+        """Run the pass this loop turn's events asked for."""
+        self._input_pass_handle = None
+        wanted, self._deferred_pass_wanted = self._deferred_pass_wanted, False
+        if self._main_power_sensor_unsub is None:
+            return
+        if wanted or self._on_input:
+            self.async_check_and_balance()
+
+    def _note_input_health(self) -> None:
+        """
+        Say once when a judged supply's input cannot be read, and when it can.
+
+        Balancing is not paused: the whole house is judged against the
+        budget meanwhile, which protects the supply and can shed what
+        the input reading would have let run. Silent before the first
+        reading, as the main meter is, so a restart announces nothing.
+        A sensor that reports a number in another unit, or in none, is
+        not starting up: it will never be read, so that is said even
+        when no reading came before it.
+        """
+        if not self._on_input:
+            return
+        if self._input_reading() is not None:
+            self._input_seen = True
+            if not self._input_lost:
+                return
+            self._input_lost = False
+            self._refresh_budget_entity()
+            if self._input_lost_announced:
+                self._input_lost_announced = False
+                _LOGGER.warning(
+                    "Supply input sensor %s is reporting again; the supply "
+                    "is judged on its input",
+                    self._input_sensor,
+                )
+                self._event_dispatcher.add_log_entry(
+                    f"Supply input sensor {self._input_sensor} is reporting "
+                    "again; the supply is judged on its input",
+                    category=NOTIFY_PROBLEM,
+                )
+            return
+        if not self._input_lost:
+            self._input_lost = True
+            self._refresh_budget_entity()
+        if self._input_misreports():
+            self._input_seen = True
+        if self._input_seen and not self._input_lost_announced:
+            self._input_lost_announced = True
+            _LOGGER.warning(
+                "Supply input sensor %s cannot be read; judging the whole "
+                "house against the budget until it reports",
+                self._input_sensor,
+            )
+            self._event_dispatcher.add_log_entry(
+                f"Supply input sensor {self._input_sensor} cannot be read; "
+                "judging the whole house against the budget",
+                category=NOTIFY_PROBLEM,
+            )
 
     def _meter_unit_problem(self, state: Any) -> str | None:
         """
@@ -1864,7 +2380,7 @@ class PowerLoadBalancer:
         flow refuses such a meter; this covers one whose unit changed later.
         """
         unit = state.attributes.get("unit_of_measurement")
-        is_current = unit in ("A", "mA", "kA")
+        is_current = unit in CURRENT_UNITS
         if self._units.current_mode and unit is not None and not is_current:
             return f"reports {unit}, not amps"
         if not self._units.current_mode and is_current:
@@ -1946,9 +2462,12 @@ class PowerLoadBalancer:
             return
 
         self._verify_sheds_took_effect()
+        self._note_input_health()
 
         current_total_power = self.get_total_house_power()
-        is_over_budget = current_total_power > self._power_budget
+        is_over_budget = (
+            self.get_total_house_power(against_full=True) > self._power_budget
+        )
         sustained_shed_due = self._update_sustained_state(current_total_power)
 
         _LOGGER.debug(
@@ -1963,8 +2482,8 @@ class PowerLoadBalancer:
             if not self._was_over_budget:
                 _LOGGER.warning(
                     "Total power %s exceeds budget %s. Initiating balancing.",
-                    self._units.fmt(current_total_power),
-                    self._units.fmt(self._power_budget),
+                    self._load_text(current_total_power),
+                    self._limit_text(against_full=True),
                 )
             else:
                 _LOGGER.debug(
@@ -1972,7 +2491,9 @@ class PowerLoadBalancer:
                     current_total_power,
                     self._power_budget,
                 )
-            shed_initiated = self._balance_down()
+            shed_initiated = self._balance_down(
+                over_budget_reason=self._over_budget_reason()
+            )
             if shed_initiated and self._sustained_since is not None:
                 self._record_sustained_shed(monotonic())
         elif sustained_shed_due:
@@ -1983,17 +2504,15 @@ class PowerLoadBalancer:
                 else 0
             )
             shed_initiated = self._balance_down(
-                f"Sustained load: at or above {self._units.fmt(self.effective_budget)} "
-                f"({self._sustained_threshold_percent}% of "
-                f"{self._units.fmt(self._power_budget)} budget) "
+                f"Sustained load: {self._sustained_limit_text()} "
                 f"for {sustained_seconds} s"
             )
             if shed_initiated:
                 _LOGGER.warning(
                     "Sustained load: %s has stayed at or above the effective "
                     "budget of %s (%s%% of %s) for %s s. Shedding.",
-                    self._units.fmt(current_total_power),
-                    self._units.fmt(self.effective_budget),
+                    self._load_text(current_total_power),
+                    self._limit_text(against_full=False),
                     self._sustained_threshold_percent,
                     self._units.fmt(self._power_budget),
                     sustained_seconds,
@@ -2006,14 +2525,14 @@ class PowerLoadBalancer:
                         "Sustained load: %s at or above the effective budget "
                         "of %s for %s s, but no appliance is available to "
                         "shed.",
-                        self._units.fmt(current_total_power),
-                        self._units.fmt(self.effective_budget),
+                        self._load_text(current_total_power),
+                        self._limit_text(against_full=False),
                         sustained_seconds,
                     )
                     self._event_dispatcher.add_log_entry(
-                        f"Unable to shed: {self._units.fmt(current_total_power)} at or "
+                        f"Unable to shed: {self._load_text(current_total_power)} at or "
                         f"above the effective budget of "
-                        f"{self._units.fmt(self.effective_budget)} with no appliance "
+                        f"{self._limit_text(against_full=False)} with no appliance "
                         f"available",
                         category=NOTIFY_PROBLEM,
                     )
@@ -2024,8 +2543,11 @@ class PowerLoadBalancer:
             if self._was_over_budget:
                 _LOGGER.info(
                     "Power returned within budget: %s <= %s",
-                    self._units.fmt(current_total_power),
-                    self._units.fmt(self._power_budget),
+                    self._load_text(
+                        current_total_power,
+                        judged=self.get_total_house_power(against_full=True),
+                    ),
+                    self._limit_text(against_full=True),
                 )
             _LOGGER.debug(
                 "Total power %s W is within budget %s W.",
@@ -2523,7 +3045,7 @@ class PowerLoadBalancer:
     def get_diagnostics_snapshot(self) -> dict[str, Any]:
         """Return runtime diagnostics data for troubleshooting."""
         now = monotonic()
-        return {
+        snapshot: dict[str, Any] = {
             "entry_id": self.entry.entry_id,
             "power_budget_watt": self._power_budget,
             "effective_budget_watt": self.effective_budget,
@@ -2576,6 +3098,22 @@ class PowerLoadBalancer:
                 self._appliance_controller.get_diagnostics_snapshot()
             ),
         }
+        if self._input_sensor is not None:
+            judgement = self._input_judgement()
+            snapshot["supply_input_meter"] = {
+                CONF_INPUT_METER_SENSOR: self._input_sensor,
+                "judged_states": sorted(self._input_states),
+                "output_limit": self._units.fmt(self._output_limit),
+                "supply_in_force_is_judged": self._on_input,
+                "judged_on": "supply input" if judgement else "whole house",
+                "input": (
+                    self._units.fmt(judgement[0]) if judgement is not None else None
+                ),
+                "whole_house": self._units.fmt(
+                    self._power_monitor.get_total_house_power()
+                ),
+            }
+        return snapshot
 
     @callback
     def _balance_up(self) -> None:
@@ -2589,7 +3127,7 @@ class PowerLoadBalancer:
         if controller.battery_hold or controller.shed_in_flight():
             return
         callbacks = BalancingCallbacks(
-            get_total_power=self.get_total_house_power,
+            get_total_power=self._restore_load,
             get_expected_power_restoration=(
                 self._appliance_controller.get_expected_power_restoration
             ),
@@ -2694,7 +3232,9 @@ class PowerLoadBalancer:
         self._appliance_controller.cancel_scheduled_turn_on(entity_id, keep_size=True)
 
     @callback
-    def _balance_down(self, reason: str | None = None) -> bool:
+    def _balance_down(
+        self, reason: str | None = None, *, over_budget_reason: str | None = None
+    ) -> bool:
         """
         Turn off appliances to bring power usage below budget.
 
@@ -2702,6 +3242,8 @@ class PowerLoadBalancer:
         still landing is held off the house total until the meter shows it.
         A sustained shed waits its own dwell before the next one, and only
         lowers the estimate until the next reading, as it always did.
+        `over_budget_reason` words an over-budget shed without making it
+        a sustained one: which path a shed takes hangs on `reason` alone.
         """
         return self._balancing_engine.balance_down(
             self._appliance_controller.is_appliance_shed,
@@ -2709,7 +3251,48 @@ class PowerLoadBalancer:
             self._note_shed_in_flight if reason is None else self._cut_estimate,
             self._held_or_backing_off,
             self._shed_for_budget,
-            reason,
+            reason or over_budget_reason,
+        )
+
+    def _over_budget_reason(self) -> str | None:
+        """
+        Return the reason of an over-budget shed on a supply judged on its input.
+
+        None everywhere else, which leaves the engine's own text. Here it
+        names the limit that was passed: "Exceeded budget of 20 A" for a
+        house at 37 A with the supply giving 2 A would send whoever reads
+        the history after the wrong reading.
+        """
+        if self._input_judgement() is None:
+            return None
+        if self._output_binds(against_full=True):
+            return (
+                "Automatic balancing: Whole house exceeded output limit of "
+                f"{self._units.fmt(self._output_limit)}"
+            )
+        return (
+            "Automatic balancing: Supply input exceeded budget of "
+            f"{self._units.fmt(self._power_budget)}"
+        )
+
+    def _sustained_limit_text(self) -> str:
+        """Return what a sustained shed says the load stayed at or above."""
+        percent = self._sustained_threshold_percent
+        judgement = self._input_judgement()
+        if judgement is None:
+            return (
+                f"at or above {self._units.fmt(self.effective_budget)} "
+                f"({percent}% of {self._units.fmt(self._power_budget)} budget)"
+            )
+        if self._output_binds(against_full=False):
+            return (
+                "whole house at or above "
+                f"{self._units.fmt(self._output_limit * percent / 100.0)} "
+                f"({percent}% of {self._units.fmt(self._output_limit)} output limit)"
+            )
+        return (
+            f"supply input at or above {self._units.fmt(self.effective_budget)} "
+            f"({percent}% of {self._units.fmt(self._power_budget)} budget)"
         )
 
     def _held_or_backing_off(self, entity_id: str) -> bool:
@@ -2788,7 +3371,7 @@ class PowerLoadBalancer:
         self._appliance_controller.schedule_auto_turn_on(
             entity_id,
             drew,
-            self.get_total_house_power,
+            self._restore_load,
             self._get_effective_budget,
         )
 
@@ -2807,6 +3390,7 @@ class PowerLoadBalancer:
         self._appliance_controller.note_shed_in_flight(
             entity_id, expected_drop, self._power_monitor.get_total_house_power()
         )
+        self._note_input_shed(entity_id, expected_drop)
 
     def _get_effective_budget(self) -> float:
         """Return the current effective budget for restore headroom checks."""

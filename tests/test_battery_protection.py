@@ -44,7 +44,6 @@ from custom_components.power_load_balancer.diagnostics import (
 from tests.conftest import (
     BUDGET,
     DOWNSTAIRS,
-    MAIN_SENSOR,
     TANK_VA,
     UPSTAIRS,
     UPSTAIRS_POWER,
@@ -1276,28 +1275,17 @@ async def test_a_source_picked_after_fixed_asks_for_its_supply_states_again(
     other = "select.other_supply"
     hass.states.async_set(other, "Grid", {"options": ["Grid", "Island"]})
     entry = await _protected(hass, world, setup_balancer)
-    main = {
-        "main_power_sensor": MAIN_SENSOR,
-        "power_budget_watt": BUDGET,
-        "cooldown_seconds": 120,
-    }
-
     result = await hass.config_entries.options.async_init(entry.entry_id)
     result = await hass.config_entries.options.async_configure(
-        result["flow_id"], {"next_step_id": "edit_main_sensor"}
+        result["flow_id"], {"next_step_id": "budget_states"}
     )
-    result = await hass.config_entries.options.async_configure(
-        result["flow_id"], {**main, "budget_mode": "fixed"}
-    )
+    result = await hass.config_entries.options.async_configure(result["flow_id"], {})
     await _save(hass, result)
     assert "budget_source_entity" not in entry.data
 
     result = await hass.config_entries.options.async_init(entry.entry_id)
     result = await hass.config_entries.options.async_configure(
-        result["flow_id"], {"next_step_id": "edit_main_sensor"}
-    )
-    result = await hass.config_entries.options.async_configure(
-        result["flow_id"], {**main, "budget_mode": "source"}
+        result["flow_id"], {"next_step_id": "budget_states"}
     )
     result = await hass.config_entries.options.async_configure(
         result["flow_id"], {"budget_source_entity": other}
@@ -1327,16 +1315,7 @@ async def test_a_new_budget_source_asks_for_its_supply_states_again(
 
     result = await hass.config_entries.options.async_init(entry.entry_id)
     result = await hass.config_entries.options.async_configure(
-        result["flow_id"], {"next_step_id": "edit_main_sensor"}
-    )
-    result = await hass.config_entries.options.async_configure(
-        result["flow_id"],
-        {
-            "main_power_sensor": MAIN_SENSOR,
-            "power_budget_watt": BUDGET,
-            "cooldown_seconds": 120,
-            "budget_mode": "source",
-        },
+        result["flow_id"], {"next_step_id": "budget_states"}
     )
     assert result["step_id"] == "budget_states"
     result = await hass.config_entries.options.async_configure(

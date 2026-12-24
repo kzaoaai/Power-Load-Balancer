@@ -16,6 +16,7 @@ from homeassistant.util import dt as dt_util
 from pytest_homeassistant_custom_component.common import async_fire_time_changed
 
 from custom_components.power_load_balancer import config_flow
+from custom_components.power_load_balancer.const import DOMAIN
 from tests.conftest import BUDGET, MAIN_SENSOR, balancer_of
 
 SOURCE = "sensor.home_power_source"
@@ -213,6 +214,14 @@ def _main_input(**changes: object) -> dict:
     }
 
 
+async def _budget_page(hass, entry):
+    """Open the per-state budget page from the options menu."""
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    return await hass.config_entries.options.async_configure(
+        result["flow_id"], {"next_step_id": "budget_states"}
+    )
+
+
 async def _pick(hass, result, entity_id: str = SOURCE):
     """Choose the source on the variable budget page, which lists its states."""
     return await hass.config_entries.options.async_configure(
@@ -241,13 +250,11 @@ async def test_a_variable_budget_is_set_per_state_in_the_main_settings(
     )
     entry = await setup_balancer()
     result = await _main_form(hass, entry)
-    assert "budget_mode" in _offered(result)
+    assert "budget_mode" not in _offered(result)
 
     assert "budget_source_entity" not in _offered(result)
 
-    result = await hass.config_entries.options.async_configure(
-        result["flow_id"], _main_input(budget_mode="source")
-    )
+    result = await _budget_page(hass, entry)
     assert result["step_id"] == "budget_states"
     assert _offered(result) == ["budget_source_entity", "budget_raise_delay_seconds"]
 
@@ -290,10 +297,7 @@ async def test_a_state_the_entity_does_not_declare_can_be_added(
     """A plain sensor lists no options; typing a state gives it a field."""
     hass.states.async_set(SOURCE, "Solar")
     entry = await setup_balancer()
-    result = await _main_form(hass, entry)
-    result = await hass.config_entries.options.async_configure(
-        result["flow_id"], _main_input(budget_mode="source")
-    )
+    result = await _budget_page(hass, entry)
     result = await _pick(hass, result)
     assert _offered(result)[2:] == ["Solar", "add_states"]
 
@@ -316,10 +320,7 @@ async def test_the_per_state_form_needs_one_budget(hass, world, setup_balancer):
     """All blank would follow the entity and never change anything."""
     hass.states.async_set(SOURCE, "Solar")
     entry = await setup_balancer()
-    result = await _main_form(hass, entry)
-    result = await hass.config_entries.options.async_configure(
-        result["flow_id"], _main_input(budget_mode="source")
-    )
+    result = await _budget_page(hass, entry)
     result = await _pick(hass, result)
     result = await hass.config_entries.options.async_configure(
         result["flow_id"], {"budget_source_entity": SOURCE}
@@ -327,15 +328,20 @@ async def test_the_per_state_form_needs_one_budget(hass, world, setup_balancer):
     assert result["errors"] == {"base": "budget_map_required"}
 
 
-async def test_a_variable_budget_needs_an_entity(hass, world, setup_balancer):
-    """Variable with nothing to follow is refused on its own page."""
-    entry = await setup_balancer()
-    result = await _main_form(hass, entry)
-    result = await hass.config_entries.options.async_configure(
+async def test_a_variable_budget_needs_an_entity(hass, world):
+    """
+    Variable with nothing to follow is refused on its own page.
+
+    At first setup only: from the options menu an empty entity means fixed.
+    """
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": "user"}
+    )
+    result = await hass.config_entries.flow.async_configure(
         result["flow_id"], _main_input(budget_mode="source")
     )
     assert result["step_id"] == "budget_states"
-    result = await hass.config_entries.options.async_configure(result["flow_id"], {})
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], {})
     assert result["step_id"] == "budget_states"
     assert result["errors"] == {"budget_source_entity": "source_entity_required"}
 
@@ -348,10 +354,7 @@ async def test_a_different_source_lists_its_own_states_afresh(
     hass.states.async_set(SOURCE, "Generator")
     hass.states.async_set(other, "Day", {"options": ["Day", "Night"]})
     entry = await _setup(hass, setup_balancer, "Generator")
-    result = await _main_form(hass, entry)
-    result = await hass.config_entries.options.async_configure(
-        result["flow_id"], _main_input(budget_mode="source")
-    )
+    result = await _budget_page(hass, entry)
     assert result["step_id"] == "budget_states"
     assert set(SOURCE_MAP) <= set(_offered(result)), "saved states not offered"
 
@@ -375,12 +378,14 @@ async def test_switching_to_fixed_stops_following_but_keeps_the_states(
     """Fixed turns the feature off; switching back offers the old budgets."""
     hass.states.async_set(SOURCE, "Generator")
     entry = await _setup(hass, setup_balancer, "Generator")
-    result = await _main_form(hass, entry)
-    mode = next(k for k in result["data_schema"].schema if str(k) == "budget_mode")
-    assert mode.default() == "source", "a following budget opened as fixed"
-    result = await hass.config_entries.options.async_configure(
-        result["flow_id"], _main_input(budget_mode="fixed")
+    result = await _budget_page(hass, entry)
+    source = next(
+        k for k in result["data_schema"].schema if str(k) == "budget_source_entity"
     )
+    assert source.description["suggested_value"] == SOURCE, (
+        "a following budget opened as fixed"
+    )
+    result = await hass.config_entries.options.async_configure(result["flow_id"], {})
     assert result["step_id"] == "init"
     await _finish(hass, result)
 

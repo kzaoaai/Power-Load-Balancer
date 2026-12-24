@@ -29,6 +29,7 @@ from homeassistant.const import (
     STATE_UNKNOWN,
 )
 from homeassistant.core import callback
+from homeassistant.data_entry_flow import section
 from homeassistant.helpers.selector import (
     BooleanSelector,
     EntitySelector,
@@ -77,12 +78,16 @@ from .const import (
     CONF_DEVICE_COOLDOWN,
     CONF_FALLBACK_VOLTAGE,
     CONF_IMPORTANCE,
+    CONF_INPUT_CHECK,
+    CONF_INPUT_METER_SENSOR,
+    CONF_INPUT_METER_STATES,
     CONF_LOAD_TYPE,
     CONF_MAIN_POWER_SENSOR,
     CONF_MEASURE_UNIT,
     CONF_NOMINAL_POWER_WATT,
     CONF_NOTIFY_CHANNELS,
     CONF_NOTIFY_SERVICES,
+    CONF_OUTPUT_LIMIT_AMPS,
     CONF_POWER_BUDGET_WATT,
     CONF_POWER_DRAW_MODE,
     CONF_RATED_CURRENT,
@@ -90,6 +95,7 @@ from .const import (
     CONF_SUSTAINED_ENABLED,
     CONF_SUSTAINED_THRESHOLD_PERCENT,
     CONF_VOLTAGE_SENSOR,
+    CURRENT_UNITS,
     DEFAULT_BATTERY_CUTOFF_PERCENT,
     DEFAULT_BUDGET_RAISE_DELAY_SECONDS,
     DEFAULT_COOLDOWN_SECONDS,
@@ -305,9 +311,6 @@ def _get_power_sensor_selector() -> EntitySelector:
     )
 
 
-CURRENT_UNITS = ("A", "mA", "kA")
-
-
 def _is_current_mode(config_data: Mapping[str, Any]) -> bool:
     """Return whether an entry measures in amps."""
     return config_data.get(CONF_MEASURE_UNIT) == MEASURE_CURRENT
@@ -518,6 +521,83 @@ Settings changed from an entity on the device, never from this flow.
 A flow left open keeps the copy of the configuration it started with; saving
 must not put an old cutoff back over the one the slider has set since.
 """
+
+
+def _page_settings(config_data: Mapping[str, Any]) -> dict[str, tuple[Any, ...]]:
+    """
+    Return what each options page holds, keyed by the page's label.
+
+    Read with the defaults each form shows, so submitting a page untouched,
+    which writes those defaults out, does not count as a change.
+    """
+    data = dict(config_data)
+    return {
+        "Main settings": (
+            data.get(CONF_MEASURE_UNIT) or DEFAULT_MEASURE_UNIT,
+            data.get(CONF_MAIN_POWER_SENSOR),
+            data.get(CONF_VOLTAGE_SENSOR),
+            data.get(CONF_FALLBACK_VOLTAGE, DEFAULT_FALLBACK_VOLTAGE),
+            data.get(CONF_POWER_BUDGET_WATT),
+            _global_cooldown(data),
+            bool(data.get(CONF_SUSTAINED_ENABLED, DEFAULT_SUSTAINED_ENABLED)),
+            data.get(
+                CONF_SUSTAINED_THRESHOLD_PERCENT, DEFAULT_SUSTAINED_THRESHOLD_PERCENT
+            ),
+            data.get(
+                CONF_SUSTAINED_DURATION_SECONDS, DEFAULT_SUSTAINED_DURATION_SECONDS
+            ),
+        ),
+        "Budget per supply": (
+            data.get(CONF_BUDGET_SOURCE_ENTITY),
+            data.get(CONF_BUDGET_SOURCE_MAP) or {},
+            data.get(
+                CONF_BUDGET_RAISE_DELAY_SECONDS, DEFAULT_BUDGET_RAISE_DELAY_SECONDS
+            ),
+            bool(data.get(CONF_INPUT_CHECK, False)),
+            data.get(CONF_INPUT_METER_SENSOR),
+            sorted(data.get(CONF_INPUT_METER_STATES) or []),
+            data.get(CONF_OUTPUT_LIMIT_AMPS),
+        ),
+        "Notifications": (
+            sorted(resolve_notify_services(data)),
+            resolve_notify_channels(data),
+        ),
+        "Battery protection": (
+            bool(data.get(CONF_BATTERY_PROTECTION, False)),
+            data.get(CONF_BATTERY_ENTITY),
+            sorted(_supply_states(data)),
+        ),
+    }
+
+
+def _changes_line(
+    hass: HomeAssistant,
+    entry: ConfigEntry,
+    staged: Mapping[str, Any],
+    importances: Mapping[str, int],
+) -> str:
+    """
+    Return the menu's line naming the pages that Save has yet to store.
+
+    It also warns of a supply input meter that the staged settings leave
+    unusable, since other pages can do that without the budget page knowing.
+    """
+    live = _page_settings({**entry.data, **entry.options})
+    changed = [
+        label
+        for label, values in _page_settings(staged).items()
+        if values != live[label]
+    ]
+    if any(
+        subentry_id in entry.subentries
+        and importance_of(entry.subentries[subentry_id].data) != importance
+        for subentry_id, importance in importances.items()
+    ):
+        changed.append("Appliances and shed order")
+    line = "Nothing changed yet."
+    if changed:
+        line = f"Changed, not saved yet: {', '.join(changed)}."
+    return line + _input_meter_note(hass, staged)
 
 
 def _battery_schema(
@@ -827,14 +907,18 @@ def _cooldown_selector() -> NumberSelector:
     )
 
 
-def _main_sensor_schema(config_data: dict[str, Any]) -> vol.Schema:
+def _main_sensor_schema(
+    config_data: dict[str, Any], *, with_budget_mode: bool
+) -> vol.Schema:
     """
     Return the main settings form: meter, budget, cooldown, sustained load.
 
     The budget is either one figure or follows a source entity, one budget
     per state of it. The figure stays required in both modes: it is what the
     balancer starts on and keeps while the source reports a state with no
-    budget of its own.
+    budget of its own. The Fixed or Variable choice is asked only at first
+    setup: the options menu has the per-state page as an entry of its own,
+    and its supply entity field is that choice there.
     """
     sensor = config_data.get(CONF_MAIN_POWER_SENSOR)
     budget = config_data.get(CONF_POWER_BUDGET_WATT)
@@ -881,18 +965,21 @@ def _main_sensor_schema(config_data: dict[str, Any]) -> vol.Schema:
                 unit_of_measurement="V",
             )
         )
-    fields.update(
-        {
+    if with_budget_mode:
+        fields[
             vol.Required(
                 CONF_BUDGET_MODE,
                 default=BUDGET_MODE_SOURCE if source else BUDGET_MODE_FIXED,
-            ): SelectSelector(
-                SelectSelectorConfig(
-                    options=list(BUDGET_MODES),
-                    mode=SelectSelectorMode.LIST,
-                    translation_key="budget_mode",
-                )
-            ),
+            )
+        ] = SelectSelector(
+            SelectSelectorConfig(
+                options=list(BUDGET_MODES),
+                mode=SelectSelectorMode.LIST,
+                translation_key="budget_mode",
+            )
+        )
+    fields.update(
+        {
             vol.Required(
                 CONF_POWER_BUDGET_WATT,
                 **({"default": budget} if budget is not None else {}),
@@ -963,7 +1050,13 @@ def _switch_unit(config_data: dict[str, Any], user_input: dict[str, Any]) -> str
 def _store_other_main_settings(
     config_data: dict[str, Any], user_input: dict[str, Any]
 ) -> None:
-    """Store the cooldown, the sustained-load settings and the budget mode."""
+    """
+    Store the cooldown, the sustained-load settings and the budget mode.
+
+    Only an explicit Fixed forgets the source entity. The options form has no
+    mode field, and reading its absence as Fixed would turn a variable budget
+    off on every save of the main settings.
+    """
     cooldown = user_input.get(CONF_COOLDOWN_SECONDS)
     config_data[CONF_COOLDOWN_SECONDS] = (
         int(cooldown)
@@ -971,7 +1064,7 @@ def _store_other_main_settings(
         else DEFAULT_COOLDOWN_SECONDS
     )
     _store_sustained_options(config_data, user_input)
-    if user_input.get(CONF_BUDGET_MODE, BUDGET_MODE_FIXED) != BUDGET_MODE_SOURCE:
+    if user_input.get(CONF_BUDGET_MODE) == BUDGET_MODE_FIXED:
         config_data.pop(CONF_BUDGET_SOURCE_ENTITY, None)
 
 
@@ -998,9 +1091,10 @@ def _store_main_sensor_input(
     """
     Validate the main settings form and store it; return errors and a note.
 
-    Choosing a fixed budget forgets the source entity but keeps its per-state
-    budgets, so switching back offers them again. A variable budget picks its
-    source on the per-state page that follows. Switching the unit stores the
+    Choosing a fixed budget at first setup forgets the source entity but
+    keeps its per-state budgets, so switching back offers them again. A
+    variable budget picks its source on the per-state page that follows.
+    Switching the unit stores the
     form with its budgets in the new unit, without checking the meter yet,
     and returns a note: the form is shown again in the new unit.
     """
@@ -1134,14 +1228,197 @@ def _raise_delay_selector() -> NumberSelector:
     )
 
 
+INPUT_SECTION = "supply_input_meter"
+"""
+The form section holding the supply input meter's fields.
+
+Only the form nests them: the four settings stay flat in the entry's data.
+"""
+
+
+def _input_section(
+    states: list[str], values: Mapping[str, Any]
+) -> tuple[vol.Optional, section]:
+    """
+    Return the supply input meter group, pre-filled from `values`.
+
+    The pickers and the number are suggested values, not defaults: a cleared
+    field arrives as a missing key, and a default would be put back in its
+    place, so it could never be cleared. Closed while the feature is off, to
+    keep the page short for those who do not use it.
+    """
+    enabled = bool(values.get(CONF_INPUT_CHECK, False))
+    ticked = values.get(CONF_INPUT_METER_STATES)
+    fields: dict[Any, Any] = {
+        vol.Optional(CONF_INPUT_CHECK, default=enabled): BooleanSelector(),
+        vol.Optional(
+            CONF_INPUT_METER_STATES,
+            description={
+                "suggested_value": [state for state in ticked or [] if state in states]
+            },
+        ): SelectSelector(
+            SelectSelectorConfig(
+                options=states, mode=SelectSelectorMode.DROPDOWN, multiple=True
+            )
+        ),
+        vol.Optional(
+            CONF_INPUT_METER_SENSOR,
+            description={"suggested_value": values.get(CONF_INPUT_METER_SENSOR)},
+        ): _current_sensor_selector(),
+        vol.Optional(
+            CONF_OUTPUT_LIMIT_AMPS,
+            description={"suggested_value": values.get(CONF_OUTPUT_LIMIT_AMPS)},
+        ): NumberSelector(
+            NumberSelectorConfig(
+                min=0.1,
+                step=0.1,
+                mode=NumberSelectorMode.BOX,
+                unit_of_measurement="A",
+            )
+        ),
+    }
+    return (
+        vol.Optional(INPUT_SECTION),
+        section(vol.Schema(fields), {"collapsed": not enabled}),
+    )
+
+
+def _input_sensor_error(
+    hass: HomeAssistant, main_sensor: str | None, sensor: str | None
+) -> str | None:
+    """Return why this sensor cannot be the supply input meter, or None."""
+    if not sensor:
+        return "input_meter_required"
+    if sensor == main_sensor:
+        return "input_meter_is_main"
+    state = hass.states.get(sensor)
+    if state is None:
+        return None
+    unit = state.attributes.get("unit_of_measurement")
+    if unit is None and state.state in (STATE_UNKNOWN, STATE_UNAVAILABLE):
+        # A sensor that is down and shows no unit cannot be judged yet. The
+        # balancer reports one it cannot read, so it is let through here.
+        return None
+    if unit not in CURRENT_UNITS:
+        return "input_meter_not_current"
+    return None
+
+
+def _input_supplies_error(
+    group: Mapping[str, Any], budgets: Mapping[str, float]
+) -> str | None:
+    """Return what is wrong with the judged supplies or the output limit."""
+    ticked = group.get(CONF_INPUT_METER_STATES) or []
+    limit = group.get(CONF_OUTPUT_LIMIT_AMPS)
+    error = None
+    if not ticked:
+        error = "input_states_required"
+    elif any(name not in budgets for name in ticked):
+        error = "input_state_needs_budget"
+    elif limit is None:
+        error = "output_limit_required"
+    elif any(limit <= budgets[name] for name in ticked):
+        error = "output_limit_too_low"
+    return error
+
+
+def _input_meter_error(
+    hass: HomeAssistant,
+    main_sensor: str | None,
+    group: Mapping[str, Any],
+    budgets: Mapping[str, float],
+) -> str | None:
+    """
+    Return why a switched-on supply input meter cannot work, or None.
+
+    The balancer quietly leaves the feature off for most of these, so the
+    page refuses them instead of accepting a setup that does nothing. With
+    the feature off nothing is checked: a half-filled group is kept for later.
+    """
+    if not group.get(CONF_INPUT_CHECK):
+        return None
+    return _input_sensor_error(
+        hass, main_sensor, group.get(CONF_INPUT_METER_SENSOR)
+    ) or _input_supplies_error(group, budgets)
+
+
+_INPUT_METER_REASONS = {
+    "input_meter_required": "no input current sensor is chosen",
+    "input_meter_is_main": "its sensor is the main meter",
+    "input_meter_not_current": "its sensor does not measure current",
+    "input_states_required": "no supply is chosen",
+    "input_state_needs_budget": "a chosen supply has no budget",
+    "output_limit_required": "no inverter output limit is set",
+    "output_limit_too_low": "the output limit is not above a chosen supply's budget",
+}
+
+
+def _input_meter_note(hass: HomeAssistant, staged: Mapping[str, Any]) -> str:
+    """
+    Return the menu's warning about an unusable supply input meter, or nothing.
+
+    Saving stays allowed. Power mode and a fixed budget leave the meter idle
+    by design, so neither is worth a warning.
+    """
+    if not (_is_current_mode(staged) and staged.get(CONF_BUDGET_SOURCE_ENTITY)):
+        return ""
+    error = _input_meter_error(
+        hass,
+        staged.get(CONF_MAIN_POWER_SENSOR),
+        staged,
+        staged.get(CONF_BUDGET_SOURCE_MAP) or {},
+    )
+    if error is None:
+        return ""
+    return (
+        " The supply input meter is switched on but will not be used as set: "
+        f"{_INPUT_METER_REASONS[error]}. Open Budget per supply."
+    )
+
+
+def _store_input_meter(
+    config_data: dict[str, Any],
+    group: Mapping[str, Any],
+    budgets: Mapping[str, float],
+) -> None:
+    """
+    Store the supply input meter group flat in config data.
+
+    Only supplies that have a budget can be judged, so others are dropped
+    from the list. A cleared value is removed rather than stored empty.
+    """
+    config_data[CONF_INPUT_CHECK] = bool(group.get(CONF_INPUT_CHECK, False))
+    sensor = group.get(CONF_INPUT_METER_SENSOR)
+    limit = group.get(CONF_OUTPUT_LIMIT_AMPS)
+    values = {
+        CONF_INPUT_METER_STATES: [
+            str(name)
+            for name in group.get(CONF_INPUT_METER_STATES) or []
+            if name in budgets
+        ],
+        CONF_INPUT_METER_SENSOR: str(sensor) if sensor else None,
+        CONF_OUTPUT_LIMIT_AMPS: None if limit is None else float(limit),
+    }
+    for key, value in values.items():
+        if value:
+            config_data[key] = value
+        else:
+            config_data.pop(key, None)
+
+
 def _budget_states_schema(
-    config_data: dict[str, Any], states: list[str], prefill: dict[str, Any]
+    config_data: dict[str, Any],
+    states: list[str],
+    prefill: dict[str, Any],
+    typed_group: Mapping[str, Any] | None = None,
 ) -> vol.Schema:
     """
     Return the variable budget form: its source, then one field per state.
 
     Until a source is chosen there are no states to ask about, so the form is
-    the source and the delay alone.
+    the source and the delay alone. When measuring current, the supply input
+    meter group follows the states; `typed_group` is what was just submitted
+    in it, shown instead of the stored values so nothing typed is lost.
     """
     source = config_data.get(CONF_BUDGET_SOURCE_ENTITY)
     fields: dict[Any, Any] = {
@@ -1179,22 +1456,44 @@ def _budget_states_schema(
     fields[vol.Optional(ADD_STATES_FIELD, default=[])] = SelectSelector(
         SelectSelectorConfig(options=[], multiple=True, custom_value=True)
     )
+    if current_mode and states:
+        key, group = _input_section(
+            states, config_data if typed_group is None else typed_group
+        )
+        fields[key] = group
     return vol.Schema(fields)
 
 
 _BUDGET_FORM_KEYS = frozenset(
-    {CONF_BUDGET_SOURCE_ENTITY, CONF_BUDGET_RAISE_DELAY_SECONDS, ADD_STATES_FIELD}
+    {
+        CONF_BUDGET_SOURCE_ENTITY,
+        CONF_BUDGET_RAISE_DELAY_SECONDS,
+        ADD_STATES_FIELD,
+        INPUT_SECTION,
+    }
 )
+
+
+_SOURCE_BOUND_KEYS = (
+    CONF_BUDGET_SOURCE_MAP,
+    CONF_BATTERY_SUPPLY_STATES,
+    CONF_INPUT_METER_STATES,
+)
+"""The settings that name states of the budget source, and fall with it."""
 
 
 class _BudgetStatesStep:
     """
     The variable budget form, shared by the config and options flows.
 
-    Shown after the main settings when the budget is variable. The source is
-    picked on the same page as the budgets: choosing one, or a different one,
+    Shown after the main settings at first setup when the budget is variable,
+    and from its own entry in the options menu, where leaving the source
+    empty means one fixed budget. The source is picked on the same page as
+    the budgets: choosing one, or a different one,
     and submitting lists its states. A different source starts its budgets
-    afresh, since the old states mean nothing to it. A state left blank has
+    afresh, since the old states mean nothing to it; until budgets for the new
+    one are accepted, emptying the field or picking the old source again
+    brings the old ones back. A state left blank has
     no budget of its own: while the source reports it, the budget stays where
     it was.
     """
@@ -1203,6 +1502,86 @@ class _BudgetStatesStep:
     _config_data: dict[str, Any]
     _added_source_states: list[str]
     _supply_states_stale: bool = False
+    _empty_source_means_fixed: bool = False
+    # The source this flow first moved away from, the settings bound to it and
+    # the stale flag of then. None once a new source has its budgets.
+    _source_undo: tuple[str, dict[str, Any], bool] | None = None
+    # The source whose settings a fixed budget chosen in this flow left in
+    # place: picking it again finds them as they were.
+    _fixed_from: str | None = None
+
+    def _remember_source(self, entity_id: str) -> None:
+        """
+        Keep what a change of source is about to drop.
+
+        Only the first change is kept: whatever was picked in between never
+        had budgets of its own to go back to.
+        """
+        if self._source_undo is not None:
+            return
+        kept = {
+            key: deepcopy(self._config_data[key])
+            for key in _SOURCE_BOUND_KEYS
+            if key in self._config_data
+        }
+        self._source_undo = (entity_id, kept, self._supply_states_stale)
+
+    def _undo_source_change(self) -> None:
+        """Put back what moving away from the remembered source dropped."""
+        if self._source_undo is None:
+            return
+        _, kept, stale = self._source_undo
+        for key in _SOURCE_BOUND_KEYS:
+            self._config_data.pop(key, None)
+        self._config_data.update(kept)
+        self._supply_states_stale = stale
+        self._source_undo = None
+
+    def _change_source(
+        self,
+        previous: str | None,
+        picked: str,
+        typed_group: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        """
+        Move to another budget source and return the budgets to show for it.
+
+        Going back to the source this flow started from restores its settings:
+        a wrong pick must not cost its budgets and the states chosen among
+        them. Any other source starts afresh.
+        """
+        back_to_first = self._source_undo is not None and picked == self._source_undo[0]
+        back_from_fixed = not previous and picked == self._fixed_from
+        if back_to_first:
+            self._undo_source_change()
+        if back_to_first or back_from_fixed:
+            # The settings in place are this source's own: those just put
+            # back, or those a fixed budget chosen in this flow left alone.
+            if typed_group is not None:
+                typed_group[CONF_INPUT_METER_STATES] = self._config_data.get(
+                    CONF_INPUT_METER_STATES, []
+                )
+        else:
+            # Remembered also when coming from a fixed budget, under the
+            # source that budget was chosen from if this flow saw it, else
+            # under no name: going back finds the kept settings again.
+            self._remember_source(previous or self._fixed_from or "")
+            if previous:
+                self._config_data[CONF_BUDGET_SOURCE_MAP] = {}
+            # The states named as a supply were the old source's too, also
+            # after a round trip through Fixed to another source: Fixed
+            # clears the source but keeps the map. Left in place they would
+            # match nothing, and a house on the grid would count as running
+            # on its battery.
+            self._config_data.pop(CONF_BATTERY_SUPPLY_STATES, None)
+            self._supply_states_stale = True
+            self._config_data.pop(CONF_INPUT_METER_STATES, None)
+            if typed_group is not None:
+                typed_group.pop(CONF_INPUT_METER_STATES, None)
+        self._fixed_from = None
+        self._config_data[CONF_BUDGET_SOURCE_ENTITY] = picked
+        self._added_source_states = []
+        return dict(self._config_data.get(CONF_BUDGET_SOURCE_MAP) or {})
 
     async def _async_return_to_menu(self) -> ConfigFlowResult:
         """Return to the flow's menu once the form is done."""
@@ -1219,25 +1598,31 @@ class _BudgetStatesStep:
             self._config_data.get(CONF_BUDGET_SOURCE_MAP) or {}
         )
 
+        typed_group: dict[str, Any] | None = None
+
         if user_input is not None:
+            if INPUT_SECTION in user_input:
+                typed_group = dict(user_input[INPUT_SECTION])
+            picked = user_input.get(CONF_BUDGET_SOURCE_ENTITY)
+            if not picked and self._empty_source_means_fixed:
+                # A fixed budget. Only the source goes: the per-state budgets
+                # and everything else on this page stay for next time, those
+                # of the old source if another was tried on the way here.
+                owner = self._source_undo[0] if self._source_undo else entity_id
+                self._undo_source_change()
+                self._fixed_from = owner or self._fixed_from
+                self._config_data.pop(CONF_BUDGET_SOURCE_ENTITY, None)
+                self._added_source_states = []
+                self._supply_states_stale = False
+                return await self._async_return_to_menu()
             delay = user_input.get(CONF_BUDGET_RAISE_DELAY_SECONDS)
             if isinstance(delay, (int, float)):
                 self._config_data[CONF_BUDGET_RAISE_DELAY_SECONDS] = int(delay)
-            picked = user_input.get(CONF_BUDGET_SOURCE_ENTITY)
             if not picked:
                 errors[CONF_BUDGET_SOURCE_ENTITY] = "source_entity_required"
             elif picked != entity_id:
-                if entity_id:
-                    self._config_data[CONF_BUDGET_SOURCE_MAP] = {}
-                    prefill = {}
-                # The states named as a supply were the old source's too, also
-                # after a round trip through Fixed, which clears the source but
-                # keeps the map. Left in place they would match nothing, and a
-                # house on the grid would count as running on its battery.
-                self._config_data.pop(CONF_BATTERY_SUPPLY_STATES, None)
-                self._supply_states_stale = True
-                self._config_data[CONF_BUDGET_SOURCE_ENTITY] = picked
-                self._added_source_states = added = []
+                prefill = self._change_source(entity_id, picked, typed_group)
+                added = self._added_source_states
                 entity_id = picked
             else:
                 result = await self._async_take_budgets(user_input, added, errors)
@@ -1259,7 +1644,9 @@ class _BudgetStatesStep:
             )
         return self.async_show_form(  # type: ignore[attr-defined]
             step_id="budget_states",
-            data_schema=_budget_states_schema(self._config_data, states, prefill),
+            data_schema=_budget_states_schema(
+                self._config_data, states, prefill, typed_group
+            ),
             errors=errors,
             description_placeholders={
                 "budget": str(self._config_data.get(CONF_POWER_BUDGET_WATT)),
@@ -1273,7 +1660,8 @@ class _BudgetStatesStep:
         Store the budgets entered for the source's states, or note what is missing.
 
         Typed-in states get a field of their own and the form comes back;
-        otherwise at least one budget is needed.
+        otherwise at least one budget is needed, and a switched-on supply
+        input meter has to be complete. Nothing is stored until both hold.
         """
         current_mode = _is_current_mode(self._config_data)
         entered = {
@@ -1296,8 +1684,22 @@ class _BudgetStatesStep:
         if not entered:
             errors["base"] = "budget_map_required"
             return None
+        group = user_input.get(INPUT_SECTION)
+        if group is not None:
+            error = _input_meter_error(
+                self.hass,
+                self._config_data.get(CONF_MAIN_POWER_SENSOR),
+                group,
+                entered,
+            )
+            if error:
+                errors["base"] = error
+                return None
+            _store_input_meter(self._config_data, group, entered)
         self._config_data[CONF_BUDGET_SOURCE_MAP] = entered
         self._added_source_states = []
+        # A source with accepted budgets is meant: nothing may revert it.
+        self._source_undo = None
         return await self._async_return_to_menu()
 
 
@@ -1518,7 +1920,7 @@ class PowerLoadBalancerConfigFlow(_BudgetStatesStep, ConfigFlow, domain=DOMAIN):
 
         return self.async_show_form(
             step_id="edit_main_sensor",
-            data_schema=_main_sensor_schema(self._config_data),
+            data_schema=_main_sensor_schema(self._config_data, with_budget_mode=True),
             errors=errors,
             description_placeholders={"note": _unit_note(note)},
         )
@@ -1535,6 +1937,8 @@ class PowerLoadBalancerOptionsFlow(_BudgetStatesStep, OptionsFlow):
     It covers the balancer's own settings. Appliances are subentries, edited
     from the integration page.
     """
+
+    _empty_source_means_fixed = True
 
     def __init__(self, config_entry: ConfigEntry) -> None:
         """
@@ -1563,17 +1967,27 @@ class PowerLoadBalancerOptionsFlow(_BudgetStatesStep, OptionsFlow):
         Appliances are added, edited and deleted elsewhere: each is a
         subentry with its own row on the integration page, and its own
         balancing switch. Here they are listed in shed order, and only their
-        importance can be changed, to reorder them side by side.
+        importance can be changed, to reorder them side by side. The menu
+        says which pages hold changes that Save has not stored yet.
         """
         return self.async_show_menu(
             step_id="init",
             menu_options=[
                 "edit_main_sensor",
+                "budget_states",
                 "edit_notifications",
                 "battery",
                 "appliances",
                 "finish",
             ],
+            description_placeholders={
+                "changes": _changes_line(
+                    self.hass,
+                    self._config_entry,
+                    self._config_data,
+                    self._importances,
+                ),
+            },
         )
 
     async def async_step_appliances(
@@ -1769,13 +2183,11 @@ class PowerLoadBalancerOptionsFlow(_BudgetStatesStep, OptionsFlow):
                 self._config_data, dict(user_input), self.hass
             )
             if not errors and not note:
-                if _wants_variable_budget(dict(user_input)):
-                    return await self.async_step_budget_states()
                 return await self.async_step_init()
 
         return self.async_show_form(
             step_id="edit_main_sensor",
-            data_schema=_main_sensor_schema(self._config_data),
+            data_schema=_main_sensor_schema(self._config_data, with_budget_mode=False),
             errors=errors,
             description_placeholders={"note": _unit_note(note)},
         )

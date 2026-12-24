@@ -494,7 +494,6 @@ async def test_switching_to_current_converts_the_budgets(hass, setup_balancer):
     form = {
         "measure_unit": "current",
         "main_power_sensor": "sensor.mains_current",
-        "budget_mode": "source",
         "power_budget_watt": 8740,
         "cooldown_seconds": 120,
         "sustained_shedding_enabled": True,
@@ -511,6 +510,9 @@ async def test_switching_to_current_converts_the_budgets(hass, setup_balancer):
     result = await hass.config_entries.options.async_configure(
         result["flow_id"],
         {**form, "power_budget_watt": 38.0, "fallback_voltage": 230},
+    )
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], {"next_step_id": "budget_states"}
     )
     assert result["step_id"] == "budget_states"
     flow = hass.config_entries.options._progress[result["flow_id"]]
@@ -560,6 +562,9 @@ async def test_a_new_entry_can_start_in_amps(hass):
     assert result["data"]["power_budget_watt"] == 34.8
 
 
+_OPTIONS_FORM = {k: v for k, v in _MAIN_FORM.items() if k != "budget_mode"}
+
+
 @pytest.mark.parametrize(
     ("typed", "kept", "said"),
     [
@@ -586,7 +591,7 @@ async def test_a_budget_typed_while_switching_is_read_in_the_new_unit(
     )
     result = await hass.config_entries.options.async_configure(
         result["flow_id"],
-        {**_MAIN_FORM, "power_budget_watt": typed, "cooldown_seconds": 300},
+        {**_OPTIONS_FORM, "power_budget_watt": typed, "cooldown_seconds": 300},
     )
     assert result["step_id"] == "edit_main_sensor"
     assert said in result["description_placeholders"]["note"]
@@ -615,7 +620,7 @@ async def test_switching_back_to_power_takes_a_budget_typed_in_watts(
         result["flow_id"], {"next_step_id": "edit_main_sensor"}
     )
     form = {
-        **_MAIN_FORM,
+        **_OPTIONS_FORM,
         "measure_unit": "power",
         "main_power_sensor": MAIN_SENSOR,
         "fallback_voltage": 230,
@@ -637,7 +642,7 @@ async def test_a_budget_in_amps_has_a_ceiling(hass, current_mode):
         result["flow_id"], {"next_step_id": "edit_main_sensor"}
     )
     form = {
-        **_MAIN_FORM,
+        **_OPTIONS_FORM,
         "main_power_sensor": MAIN_SENSOR,
         "fallback_voltage": 230,
         "power_budget_watt": 8000,
@@ -679,7 +684,6 @@ async def test_a_power_sensor_is_refused_when_measuring_current(hass, current_mo
             "measure_unit": "current",
             "main_power_sensor": MAIN_SENSOR,
             "fallback_voltage": 230,
-            "budget_mode": "fixed",
             "power_budget_watt": 34.8,
             "cooldown_seconds": 120,
             "sustained_shedding_enabled": True,

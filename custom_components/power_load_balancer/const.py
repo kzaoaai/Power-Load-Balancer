@@ -224,6 +224,19 @@ CONF_BUDGET_SOURCE_MAP = "budget_source_map"
 CONF_BUDGET_RAISE_DELAY_SECONDS = "budget_raise_delay_seconds"
 DEFAULT_BUDGET_RAISE_DELAY_SECONDS = 60
 
+CURRENT_UNITS = ("A", "mA", "kA")
+"""The units a sensor must report to be read as a current."""
+
+# A supply with a limit of its own behind an inverter (a generator) is
+# judged on the current taken from it, read by its own sensor, while its
+# budget is in force; the whole house is then held under the output limit
+# instead. Current mode with a variable budget only. The limit is stored
+# in amps and the states are names from the budget source map.
+CONF_INPUT_CHECK = "input_check"
+CONF_INPUT_METER_SENSOR = "input_meter_sensor"
+CONF_INPUT_METER_STATES = "input_meter_states"
+CONF_OUTPUT_LIMIT_AMPS = "output_limit_amps"
+
 # Whether the budget is one fixed figure or follows the source entity. Not
 # stored: the presence of a source entity is the mode, so switching back to
 # fixed keeps the per-state budgets for next time.

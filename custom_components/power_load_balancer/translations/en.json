@@ -37,6 +37,24 @@
           "add_states": "Type a state exactly as the entity reports it, capitals included, and press Submit to get a field for it.",
           "budget_source_entity": "A sensor, select or input select whose state picks the budget.",
           "budget_raise_delay_seconds": "A lower budget applies at once; a higher one waits this long, so a supply that comes back for a moment does not get appliances restored onto it."
+        },
+        "sections": {
+          "supply_input_meter": {
+            "name": "Supply input meter",
+            "description": "For a supply with its own limit behind an inverter, such as a generator. Its budget is compared with the current taken from it; the whole house is still held under the inverter's output limit.",
+            "data": {
+              "input_check": "Judge these supplies on their input current",
+              "input_meter_states": "Supplies judged on their input",
+              "input_meter_sensor": "Input current sensor",
+              "output_limit_amps": "Inverter output limit"
+            },
+            "data_description": {
+              "input_check": "Off: every supply is judged on the main meter, as before. Default: off.",
+              "input_meter_states": "While one of these supplies is in force, its budget above is compared with the input sensor instead of the main meter. Default: none.",
+              "input_meter_sensor": "Current drawn from the supply itself, in amps. If it cannot be read, the whole house is judged against the budget instead and a problem is notified once. Default: none.",
+              "output_limit_amps": "The most the whole house may draw while one of those supplies is in force. Must be above each of their budgets. Default: none."
+            }
+          }
         }
       }
     },
@@ -47,7 +65,14 @@
       "source_entity_required": "Choose the entity the budget follows, or switch the budget to fixed.",
       "main_sensor_not_current": "When measuring current, the main sensor must measure current (A or mA).",
       "main_sensor_not_power": "When measuring power, the main sensor must measure power (W or VA). Switch Measure in to Current to use a current sensor.",
-      "budget_too_large": "In amps the budget cannot be above 1000 A."
+      "budget_too_large": "In amps the budget cannot be above 1000 A.",
+      "input_meter_required": "Choose the input current sensor, or switch the input check off.",
+      "input_meter_is_main": "This is the main meter. Pick the sensor that reads the supply input alone.",
+      "input_meter_not_current": "The input sensor must measure current (A or mA).",
+      "input_states_required": "Choose at least one supply to judge on its input, or switch the input check off.",
+      "input_state_needs_budget": "Enter a budget for every supply judged on its input.",
+      "output_limit_required": "Enter the inverter's output limit.",
+      "output_limit_too_low": "The inverter output limit must be above the budget of every supply judged on its input."
     }
   },
   "config_subentries": {
@@ -120,13 +145,22 @@
     "step": {
       "init": {
         "title": "Power Load Balancer",
-        "description": "Appliances are listed on the integration page: add one with **Add appliance**, edit or delete each from its own row, and switch its balancing on or off from its **Load balancing** switch.",
+        "description": "Appliances are listed on the integration page: add one with **Add appliance**, edit or delete each from its own row, and switch its balancing on or off from its **Load balancing** switch.\n\n{changes} Save and close stores every page and reloads the balancer once; Home Assistant is not restarted.",
         "menu_options": {
           "edit_main_sensor": "Main settings",
+          "budget_states": "Budget per supply",
           "edit_notifications": "Notifications",
           "battery": "Battery protection",
           "appliances": "Appliances and shed order",
-          "finish": "Save"
+          "finish": "Save and close"
+        },
+        "menu_option_descriptions": {
+          "edit_main_sensor": "Meter, voltage, starting budget, cooldown, sustained shedding",
+          "budget_states": "The entity that names the supply, a budget for each of its states, and which supplies are judged on their own input",
+          "edit_notifications": "Which events notify, and where",
+          "battery": "Hold everything off at a low battery",
+          "appliances": "Importance and cooldown per appliance",
+          "finish": "Store every page and reload the balancer once"
         }
       },
       "edit_main_sensor": {
@@ -135,7 +169,6 @@
           "voltage_sensor": "Appliance voltage sensor (optional)",
           "fallback_voltage": "Fallback voltage",
           "main_power_sensor": "Main Power Sensor",
-          "budget_mode": "Power budget",
           "power_budget_watt": "Budget (W or VA like the meter, or A when measuring current)",
           "cooldown_seconds": "Cooldown Time (seconds)",
           "sustained_shedding_enabled": "Enable sustained-load shedding",
@@ -145,8 +178,7 @@
         "description": "Edit the main power sensor, power budget, and cooldown settings.{note}",
         "title": "Edit Main Sensor Settings",
         "data_description": {
-          "budget_mode": "Fixed keeps one budget. Variable follows another entity, such as a sensor naming the supply carrying the house, with a budget for each of its states; you pick it and set those on the next page.",
-          "power_budget_watt": "With a variable budget, this is the budget at startup and while the source reports a state without a budget of its own.",
+          "power_budget_watt": "The budget at startup and while the source reports a state without a budget of its own. With no supply entity (see Budget per supply) it is the one fixed budget.",
           "measure_unit": "Power (W or VA) is the default. Current (A) suits a supply limited by breakers: their limit stays the same however far the mains voltage sags. Switching converts the budgets at 230 V and shows this page again.",
           "main_power_sensor": "Everything the supply carries: a power sensor (W or VA) when measuring power, a current sensor (A) when measuring current.",
           "voltage_sensor": "The voltage the appliances get, used to turn their watts into amps. On a house fed through an inverter, its output voltage. Readings under 100 V or over 300 V are ignored.",
@@ -166,11 +198,11 @@
       },
       "appliances": {
         "title": "Appliances and shed order",
-        "description": "The balancer sheds appliances from the top of this table down and restores them from the bottom up, so the most important comes back first. Lower importance is shed first; equal importance keeps the order the appliances were added in. A dash marks an appliance whose balancing is switched off: the balancer never sheds it. Cooldown is the least time an appliance stays off once shed; a bold value is the appliance's own, set in its **Reconfigure** on the integration page, and the rest follow **Main settings**.\n\n| Shed order | Appliance | Importance | Cooldown |\n|:-:|:--|:-:|:-:|\n{rows}\n\nChange an importance below and submit to see the new order; submit with nothing changed to go back. Nothing is saved until you choose **Save**, which applies every change with a single reload."
+        "description": "The balancer sheds appliances from the top of this table down and restores them from the bottom up, so the most important comes back first. Lower importance is shed first; equal importance keeps the order the appliances were added in. A dash marks an appliance whose balancing is switched off: the balancer never sheds it. Cooldown is the least time an appliance stays off once shed; a bold value is the appliance's own, set in its **Reconfigure** on the integration page, and the rest follow **Main settings**.\n\n| Shed order | Appliance | Importance | Cooldown |\n|:-:|:--|:-:|:-:|\n{rows}\n\nChange an importance below and submit to see the new order; submit with nothing changed to go back. Nothing is saved until you choose **Save and close**, which applies every change with a single reload."
       },
       "budget_states": {
-        "title": "Variable budget",
-        "description": "Pick the entity whose state chooses the budget and press Submit to list its states, then enter the budget for each. Leave a state blank to keep the current budget while it is reported. Your fixed budget, {budget}, is the starting point. Picking a different entity starts its budgets afresh.",
+        "title": "Budget per supply",
+        "description": "Pick the entity whose state chooses the budget and press Submit to list its states, then enter the budget for each. Leave the entity empty for one fixed budget, the one on Main settings. Leave a state blank to keep the current budget while it is reported. The budget on Main settings, {budget}, is the starting point. Picking a different entity starts its budgets afresh.",
         "data": {
           "add_states": "Add states not listed",
           "budget_source_entity": "Budget source",
@@ -180,6 +212,24 @@
           "add_states": "Type a state exactly as the entity reports it, capitals included, and press Submit to get a field for it.",
           "budget_source_entity": "A sensor, select or input select whose state picks the budget.",
           "budget_raise_delay_seconds": "A lower budget applies at once; a higher one waits this long, so a supply that comes back for a moment does not get appliances restored onto it."
+        },
+        "sections": {
+          "supply_input_meter": {
+            "name": "Supply input meter",
+            "description": "For a supply with its own limit behind an inverter, such as a generator. Its budget is compared with the current taken from it; the whole house is still held under the inverter's output limit.",
+            "data": {
+              "input_check": "Judge these supplies on their input current",
+              "input_meter_states": "Supplies judged on their input",
+              "input_meter_sensor": "Input current sensor",
+              "output_limit_amps": "Inverter output limit"
+            },
+            "data_description": {
+              "input_check": "Off: every supply is judged on the main meter, as before. Default: off.",
+              "input_meter_states": "While one of these supplies is in force, its budget above is compared with the input sensor instead of the main meter. Default: none.",
+              "input_meter_sensor": "Current drawn from the supply itself, in amps. If it cannot be read, the whole house is judged against the budget instead and a problem is notified once. Default: none.",
+              "output_limit_amps": "The most the whole house may draw while one of those supplies is in force. Must be above each of their budgets. Default: none."
+            }
+          }
         }
       },
       "battery": {
@@ -201,11 +251,17 @@
       "notify_service_required": "Choose at least one device to notify, or set those events to “Notification in Home Assistant” instead.",
       "valid_budget_required": "Please enter a budget above zero.",
       "budget_map_required": "Enter a budget for at least one state.",
-      "source_entity_required": "Choose the entity the budget follows, or switch the budget to fixed.",
       "main_sensor_not_current": "When measuring current, the main sensor must measure current (A or mA).",
       "main_sensor_not_power": "When measuring power, the main sensor must measure power (W or VA). Switch Measure in to Current to use a current sensor.",
       "budget_too_large": "In amps the budget cannot be above 1000 A.",
-      "battery_entity_required": "Choose the battery level sensor, or switch battery protection off."
+      "battery_entity_required": "Choose the battery level sensor, or switch battery protection off.",
+      "input_meter_required": "Choose the input current sensor, or switch the input check off.",
+      "input_meter_is_main": "This is the main meter. Pick the sensor that reads the supply input alone.",
+      "input_meter_not_current": "The input sensor must measure current (A or mA).",
+      "input_states_required": "Choose at least one supply to judge on its input, or switch the input check off.",
+      "input_state_needs_budget": "Enter a budget for every supply judged on its input.",
+      "output_limit_required": "Enter the inverter's output limit.",
+      "output_limit_too_low": "The inverter output limit must be above the budget of every supply judged on its input."
     }
   },
   "entity": {
