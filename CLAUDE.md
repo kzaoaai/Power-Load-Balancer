@@ -75,8 +75,13 @@ Production installs the fork through the Home Assistant Marketplace
 - Latest release: **v2.5.0** (2026-12-24: the supply input meter and the
   fix for sheds landing together, both below). Installed in production
   that evening from the update entity (all 38 files sha256-equal to
-  the tag); it loads at the owner's next restart and has not run on
-  hardware.
+  the tag) and live since the owner's restart at 23:16 local. Seen in
+  the first minutes: a clean setup, the start on the budget of the
+  supply last in force (20 A), the raise to the battery's 36 A 300 s
+  after the source named it, and the "Budget per supply" form with its
+  stored budgets and the new section (read through the API, not in a
+  frontend). The input meter is not switched on there yet, so nothing
+  has been judged on an input on hardware.
   v2.2.2 was never
   released by itself, so the v2.3.0 notes cover both. Release
   notes on GitHub carry the per-version history; what follows is the shape
@@ -309,6 +314,28 @@ Production installs the fork through the Home Assistant Marketplace
       being asked for; in v2.4.0 only the latter). The cooldown timer
       asks before it looks, so on a silent meter the restores whose
       timers fire before the next pass wait for it, as in v2.4.0.
+  - Seen on hardware, not fixed: the appliance's own sensor can speak
+    before the meter does, and a main-meter hold then ends on its word
+    too early. Twice in the eleven days v2.4.0 ran (2026-12-18 16:54
+    and 2026-12-24 21:22 local), out of 52 over-budget passes: the
+    living-room AC was shed on 22.5 A, and a reading 10 s and 5 s
+    later was 22.0 A, the AC (6.0 and 5.6 A) still in it and nothing
+    held any more. The balancer looked for another rung and found none
+    left, so nothing was shed for it. On 2026-12-24 the AC's power
+    sensor went to 0 together with its climate state, 0.6 s after the
+    call. The meter's next reading after that, 15 s after the shed both
+    times, had fallen by 15 and 17 A: a larger load had gone off too, so
+    how late the AC's part was cannot be read from it. The
+    rule is the same in v2.5.0: that evening's readings replayed on it
+    with a second appliance on shed it as well with the input meter
+    off, and did not with it on (an input hold takes no word from the
+    appliance's sensor). So what `note_meter_reading` rests on, that a
+    drop the sensor showed before a reading is in that reading (pinned
+    by `test_a_reading_before_a_shed_lands_does_not_shed_a_second`),
+    is not true of this meter. Both cases, and 50 of the 52 passes,
+    were on the 20 A generator budget. Open for the owner: drop the
+    sensor's word on the main meter too (a wait long enough to be safe
+    leaves little of the 20 s), or leave it.
   - A rough simulation of landings (150,000 episodes a case; relay
     loads, a 5 s meter, a made-up load model and a budget that does
     not move, so the figures are an order of size and no more): with
@@ -525,6 +552,9 @@ Production installs the fork through the Home Assistant Marketplace
       the input can lag the plug's sensor and then reads a shed's draw
       with nothing held, it has no reading handler for the "one more
       reading" rule, and an appliance without a sensor gains nothing.
+      The two cases seen on the main meter ("Sheds still landing")
+      speak against it: on 2026-12-24 the input read 20.6 A with the
+      shed AC still in it, over the 20 A budget once nothing is held.
     - A shed sent on a supply not judged on its input, seconds before
       the supply changes to one that is, gets no input hold.
     - An input fall short of half a shed's drop counts for nothing,
