@@ -72,10 +72,10 @@ Production installs the fork through the Home Assistant Marketplace
 
 ## Current state and open items
 
-- Latest release: **v2.4.0** (2026-12-13, the 2026-12-13 energy review's
-  fixes). **v2.5.0 (the supply input meter and the fix for sheds landing
-  together, both below) is written and not released**: `manifest.json`
-  already says 2.5.0. v2.2.2 was never
+- Latest release: **v2.5.0** (2026-12-24: the supply input meter and the
+  fix for sheds landing together, both below). When this was written it
+  was not yet installed in production and had not run on hardware.
+  v2.2.2 was never
   released by itself, so the v2.3.0 notes cover both. Release
   notes on GitHub carry the per-version history; what follows is the shape
   of the code now.
@@ -177,7 +177,7 @@ Production installs the fork through the Home Assistant Marketplace
   - Not fixed: deleting or re-pointing a shed appliance's subentry, or
     removing the entry, still leaves it shed (plb-25).
 - **Sheds still landing** (`shed_landing.py`, v2.5.0, written
-  2026-12-24; not released, not seen on hardware). One pure class,
+  2026-12-24; not seen on hardware). One pure class,
   `LandingHolds`, keeps the drops a meter has still to show. The
   controller has one for the main meter (`_sheds_in_flight`), the
   balancer one for a supply's input (`_input_holds`).
@@ -386,8 +386,8 @@ Production installs the fork through the Home Assistant Marketplace
   typed while switching back to power reach the switch; the ceiling is
   checked when the budget is stored (`budget_too_large`). `tests/test_current_mode.py` re-runs 11 power-mode scenarios in
   current mode at 230 V; they must keep passing unchanged.
-- **Supply input meter** (v2.5.0, written 2026-12-24; not released, not
-  seen on hardware or in a real frontend). Off unless switched on, on the
+- **Supply input meter** (v2.5.0, written 2026-12-24; not seen on
+  hardware or in a real frontend). Off unless switched on, on the
   "Budget per supply" page; current mode with a variable budget only.
   - Why. A hybrid inverter adds solar and battery to what a generator
     gives, so the house can draw 20 A through the inverter while the
