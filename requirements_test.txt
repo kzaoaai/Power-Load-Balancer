@@ -6,3 +6,10 @@
 # tracking a newer core appears.
 pytest-homeassistant-custom-component==0.13.375
 colorlog==6.12.0
+
+# habluetooth is pinned to the version Home Assistant 2026.10.4 itself pins
+# (homeassistant/package_constraints.txt). The harness patches
+# habluetooth.util.recover_adapter in the setup of every test, and
+# habluetooth 10 (2026-12-20) no longer has it: unpinned, every test errors.
+# Drop this line when the harness pin moves to a release that works without it.
+habluetooth==7.1.2
