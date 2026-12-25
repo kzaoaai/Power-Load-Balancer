@@ -33,7 +33,7 @@
 
 ## Test and lint
 
-- `./scripts/test` runs the suite (590 tests). It needs `.venv` on Python
+- `./scripts/test` runs the suite (618 tests). It needs `.venv` on Python
   3.14, built from `requirements_test.txt` as `AGENTS.md` describes (harness
   0.13.375 = HA 2026.10.4; the 3.12 / HA 2025.1 harness had no subentries).
 - `uvx ruff@<version pinned in requirements.txt> check .` reports 24
@@ -80,8 +80,15 @@ Production installs the fork through the Home Assistant Marketplace
   supply last in force (20 A), the raise to the battery's 36 A 300 s
   after the source named it, and the "Budget per supply" form with its
   stored budgets and the new section (read through the API, not in a
-  frontend). The input meter is not switched on there yet, so nothing
-  has been judged on an input on hardware.
+  frontend). The input meter is in force there since 2026-12-25 00:07
+  local, for the generator (20 A) with an output limit of 36 A: armed
+  while the generator carried the house, no shed judged on it seen yet.
+  **v2.5.1 is written and not released** (`manifest.json` already says
+  so): an appliance's own sensor no longer ends a hold on the main
+  meter, what the review of that change found around the holds is fixed
+  with it ("Sheds still landing", below), and a constant-power appliance
+  with a fixed draw is given back only once that draw fits ("Restore
+  size", below).
   v2.2.2 was never
   released by itself, so the v2.3.0 notes cover both. Release
   notes on GitHub carry the per-version history; what follows is the shape
@@ -148,17 +155,39 @@ Production installs the fork through the Home Assistant Marketplace
 - **Restore size** (v2.2.2): the controller keeps what the appliance's
   sensor showed when it was shed, as the size at 230 V (`UnitModel.nominal`),
   and `get_expected_power_restoration` turns it back at the voltage now. The
-  learned draw or the rated current counts when it is higher. A fixed draw
-  only stands in when nothing was measured: `test_own_actions` pins a tank
-  measured at 1700 W, rated 2050 W, restored on the 1700. The pending
-  sensor shows the size at 230 V (`at_nominal`), so it does not rewrite
-  itself on every voltage reading. A reading under the 50 W running floor
+  draw it is set up with counts when it is higher, whichever its draw mode
+  names: the learned draw, the rated current, or the fixed draw of a
+  constant-power load (v2.5.1, below). Any other fixed draw only stands in
+  when nothing was measured: `test_own_actions` pins a tank measured at
+  1700 W, rated 2050 W, restored on the 1700. The pending sensor shows the
+  size at 230 V (`at_nominal`), so it does not rewrite itself on every
+  voltage reading. A reading under the 50 W running floor
   at the shed is kept as 0 (`_running_draw_for_appliance`): an appliance
   shed while idle is sized on its reference, or as one of unknown size. A
   restore chosen on a meter reading stops the cooldown timer but keeps the
   size (`cancel_scheduled_turn_on(keep_size=True)`), so a turn-on that did
   nothing is sized the same on the next attempt; the size goes once the
   appliance is back on.
+  - The fixed draw of a constant-power load (v2.5.1; the owner,
+    2026-12-25). A turn-on is counted at the fixed draw, so one given back
+    on less could be over the budget at once. Seen on 2026-12-20: the
+    living-room AC, shed at 2.6 A, was given back beside 12.0 A and shed
+    again 0.3 s later for the 8.6 A its 1800 W come to at the voltage it
+    had, on a 20 A budget
+    (`test_an_ac_shed_at_low_speed_waits_for_room_for_its_rating`). Of its
+    14 restores from 12-16 to 12-24, two had no room for the fixed draw,
+    and both were shed again (the other one after 255 s); nine were at 1.1
+    to 1.6 kW within 15 minutes, so it is what to expect of a compressor.
+    The price: on a small budget the AC stays off longer, and once back it
+    keeps its fixed draw reserved until its sensor reads half of it, for
+    `RESTORE_SETTLE_SECONDS` at most. Nor does it hold the room for itself:
+    a less important appliance that fits, or whose cooldown ends first, is
+    given back meanwhile and then uses that room for as long as it runs.
+    Through v2.5.0 the AC came back beside it on its low speed, and its
+    turn-on could shed the other one. In production from 12-12 to 12-24 a
+    heater came back before the AC three times (its cooldown there is
+    120 s, the AC's and the tanks' 180); by the meter there was room for
+    the AC's fixed draw beside it each time.
 - **Repeat sheds and failures** (v2.4.0):
   - An appliance shed within 300 s of its own restore doubles its
     cooldown (cap 30 min); a 10 min run, a turn-on by hand or any budget
@@ -168,10 +197,9 @@ Production installs the fork through the Home Assistant Marketplace
     cooldown (AA, decision 6, 2026-12-13). The living-room AC counts only
     if its load type is set to constant power.
   - An over-budget shed is held off the house total until the meter
-    shows it, a reading follows its own sensor showing the drop, or
-    20 s; no restore starts meanwhile (the rule: "Sheds still landing",
-    below). Sustained sheds keep their dwell and the one-reading
-    estimate cut.
+    shows it, for 20 s at most; no restore starts meanwhile (the rule:
+    "Sheds still landing", below). Sustained sheds keep their dwell and
+    the one-reading estimate cut.
   - A budget shed whose turn-off raised leaves that rung out of the ladder
     for 30 s, doubling to 15 min; a restore that raised (either path)
     waits another cooldown with its size. Only the first failure in a row
@@ -204,17 +232,17 @@ Production installs the fork through the Home Assistant Marketplace
     the drops whose own test the reading meets, and nothing while it
     meets none (another load went off). All end once every test is met
     and the reading is below the level by their sum less half the
-    smallest. A hold `SHED_LANDING_SECONDS` old ends by itself, and on
-    the main meter so does one whose own sensor showed the drop before
-    the reading (`_sheds_dropped`, as in v2.4.0: seen only as the
-    reading arrives, it is held for one more). Either lowers the level
-    by that drop. A hold added later on a reading below the level keeps
-    of that fall only what counts as landing and remembers it as fallen
-    before its time (`before`, lowered again when a hold is taken out);
-    the level never moves up. A drop of 0 takes a hold back (`forget`,
-    the level stays), an appliance shed again gets a new hold. A drop no
-    larger than `SHED_HOLD_FLOOR` holds nothing: a hold of rounding size
-    once kept an old count alive on the input.
+    smallest. A hold `SHED_LANDING_SECONDS` old ends by itself, which
+    lowers the level by that drop. Nothing else ends one, short of the
+    appliance being on again to stay: its own sensor is not asked
+    ("Not taken from the appliance", below). A hold added later on a
+    reading below the level keeps of that fall only what counts as
+    landing and remembers it as fallen before its time (`before`,
+    lowered again when a hold is taken out); the level never moves up.
+    A drop of 0 takes a hold back (`forget`, the level stays), an
+    appliance shed again gets a new hold. A drop no larger than
+    `SHED_HOLD_FLOOR` holds nothing: a hold of rounding size once kept
+    an old count alive on the input.
   - The figure a shed is noted on is not a reading. The balancer notes
     a shed on its estimate (`_note_shed_in_flight`), which a sustained
     shed has cut and a turn-on raised since the meter last reported.
@@ -225,6 +253,41 @@ Production installs the fork through the Home Assistant Marketplace
     (`test_a_shed_noted_on_a_cut_estimate_sheds_no_further`), and what
     the meter had already fallen by came off a shed noted above it
     (`test_a_later_hold_noted_above_a_fallen_meter_counts_from_the_meter`).
+  - Around the holds, in `power_balancer.py` (v2.5.1, from its review):
+    - The look (`_schedule_landing_check`). Only a pass acts on a
+      hold's time running out, and a meter that goes on reading the
+      same brings none, so a house over its budget stayed there until
+      some reading moved. One timer now runs a pass
+      `SHED_LANDING_SECONDS` + 1 after the last shed. An over-budget
+      shed sets it, and any later shed moves it on, a sustained one
+      too: that has no hold, and a look before it has landed would cost
+      the next rung. It judges nothing unless every meter the supply in
+      force is judged on has reported in the `SHED_LANDING_SECONDS`
+      before it, so after the shed (`last_reported`, which an unchanged
+      value moves too). It does not ask whether a hold is left:
+      anything that reads the judged load lets one past its time go. In
+      the production record the main meter, at 18 A and above, spends
+      65 % of the time in stretches of more than 20 s without a change.
+      At 21 s after the 33 recorded passes no reading was over the
+      budget, so the look would have shed nothing there.
+    - Turned back on by a person with its shed still held off the main
+      meter: it is sized at no less than the drop held (its sensor can
+      read 0 by then, which let a tank back in for nothing). If it
+      stands, its hold is taken back on both meters, and the house is
+      judged at what it was plus the appliance: ending the hold puts
+      back what the reading still has of its draw, and only the rest
+      goes on the estimate. With another shed in flight the meter can
+      have shown this one go, and then its draw is new
+      (`test_a_tank_taken_back_beside_another_shed_adds_what_it_draws`).
+      Vetoed, it keeps its hold, with the age it has. A hold left on
+      the input alone is taken back too, but the turn-on is not sized
+      on it.
+    - The sustained rule. A dip below the arm level that only a hold
+      makes disarmed it and forgot the last shed, and the next rung
+      waited the full dwell. `_dip_read` keeps whether the meters
+      themselves read below it at the last look of a dip. Where they
+      did not, the shed is remembered, and the next one follows
+      `SUSTAINED_ESCALATION_DWELL_SECONDS` after the hold ends.
   - What it promises, and what checks it:
     - For a shed that is the only one in flight from the moment it is
       sent until it ends, what comes off a reading is exactly v2.4.0's
@@ -239,11 +302,14 @@ Production installs the fork through the Home Assistant Marketplace
       reading and the next ask for the figure (a reading now lets a
       hold past its time go; v2.4.0 waited for the ask, which in a
       pass follows at once); a drop no larger than `SHED_HOLD_FLOOR`
-      (v2.4.0 held it and blocked restores for it); and a hold that
-      has had another beside it (under the cost, below).
+      (v2.4.0 held it and blocked restores for it); a hold v2.4.0 ended
+      on the appliance's own sensor; and a hold that has had another
+      beside it (under the cost, below).
     - Whatever is in flight, the holds never take less off a reading
-      than v2.4.0's did, so nothing is shed that v2.4.0 would have
-      spared
+      than v2.4.0's did, so a pass sheds nothing that the same pass in
+      v2.4.0 would have spared. Two things are not that pass: the look,
+      which v2.4.0 did not run, and one after an appliance was switched
+      back on, whose hold v2.4.0 kept
       (`test_the_holds_never_take_less_off_a_reading_than_one_by_one`,
       and 900,000 random sequences driven as the controller drives
       them, with sheds sent later, sent again and taken back, a third
@@ -276,13 +342,16 @@ Production installs the fork through the Home Assistant Marketplace
       load ends the hold, and one more constant to justify.
   - The cost. Where the rule differs from v2.4.0 it holds more, never
     less, for no longer than `SHED_LANDING_SECONDS` from the last
-    shed, so a needed shed can be judged late. On the main meter the
-    appliance's own sensor usually settles it at the next reading; the
-    input has no such evidence (open question for the owner, under
-    "Supply input meter"). What v2.4.0 got wrong the other way is
-    unchanged: a fall of half a drop by another load still ends a lone
-    hold with its appliance drawing, and so does the 20 s limit on a
-    slow appliance.
+    shed, so a needed shed can be judged late. What v2.4.0 got wrong
+    the other way is unchanged: a fall of half a drop by another load
+    still ends a lone hold with its appliance drawing, and so does the
+    20 s limit on a slow appliance.
+    - An appliance that is on and draws nothing when it is shed is held
+      at its learned or rated draw. The meter never falls by it, so a
+      house still over its budget sheds the next rung only once the
+      20 s are up. Through v2.5.0 its sensor ended that at the next
+      reading. The same goes for a load that arrives as the appliance
+      goes (`test_a_load_arriving_as_two_tanks_go_waits_for_the_holds`).
     - With several sheds in flight, a load that arrives after one has
       landed takes the reading back above that shed's test, and its
       drop is held again. What is hidden is up to the drops already
@@ -291,6 +360,20 @@ Production installs the fork through the Home Assistant Marketplace
       6 A arrives, 8.4 A is under-read). It lasts until the holds end,
       and the other sheds landing ends them only if the load is no
       more than half the smallest drop.
+    - The other way, a load that goes off as one of several lands
+      counts towards the drops still to come: less is held than will
+      still come off, and one appliance more can go
+      (`test_a_load_going_off_beside_a_landing_counts_as_the_other_landing`:
+      2 A go beside the 8.4 A, and 3.4 A is held for the 5.4 A to
+      come). Better than v2.4.0, which ended both holds; v2.5.0 had
+      the sensors to tell the two apart. It is not in the recorded
+      days. The same where one of two has landed and is switched back
+      on by a person while the other is still on its way: taking its
+      hold back ends the other as well.
+    - A sustained shed has no hold, as ever: a reading over the budget
+      with that appliance still in it sheds the next rung. Production
+      had 2 sustained sheds among the 39 of the eleven days below, both
+      of the last rung.
     - A landing that follows a rise counts only as far as it goes
       below the level.
     - A hold that has had another beside it counts from the shared
@@ -299,9 +382,8 @@ Production installs the fork through the Home Assistant Marketplace
       stand to the end of its time where v2.4.0 ended it, also once
       it is alone again: after a later shed on a fall that was no
       landing (also when that shed is then taken back), after a hold
-      beside it is taken out as landed or past its time, or when it
-      was itself noted above the reading (an estimate a turn-on
-      raised).
+      beside it has run out, or when it was itself noted above the
+      reading (an estimate a turn-on raised).
     - A hold noted on an estimate below the meter's reading (a
       sustained shed cut it) counts from there. If it lands before the
       sustained shed does and the reading stays above every hold's
@@ -314,47 +396,78 @@ Production installs the fork through the Home Assistant Marketplace
       being asked for; in v2.4.0 only the latter). The cooldown timer
       asks before it looks, so on a silent meter the restores whose
       timers fire before the next pass wait for it, as in v2.4.0.
-  - Seen on hardware, not fixed: the appliance's own sensor can speak
-    before the meter does, and a main-meter hold then ends on its word
-    too early. Twice in the eleven days v2.4.0 ran (2026-12-18 16:54
-    and 2026-12-24 21:22 local), out of 52 over-budget passes: the
-    living-room AC was shed on 22.5 A, and a reading 10 s and 5 s
-    later was 22.0 A, the AC (6.0 and 5.6 A) still in it and nothing
-    held any more. The balancer looked for another rung and found none
-    left, so nothing was shed for it. On 2026-12-24 the AC's power
-    sensor went to 0 together with its climate state, 0.6 s after the
-    call. The meter's next reading after that, 15 s after the shed both
-    times, had fallen by 15 and 17 A: a larger load had gone off too, so
-    how late the AC's part was cannot be read from it. The
-    rule is the same in v2.5.0: that evening's readings replayed on it
-    with a second appliance on shed it as well with the input meter
-    off, and did not with it on (an input hold takes no word from the
-    appliance's sensor). So what `note_meter_reading` rests on, that a
-    drop the sensor showed before a reading is in that reading (pinned
-    by `test_a_reading_before_a_shed_lands_does_not_shed_a_second`),
-    is not true of this meter. Both cases, and 50 of the 52 passes,
-    were on the 20 A generator budget. Open for the owner: drop the
-    sensor's word on the main meter too (a wait long enough to be safe
-    leaves little of the 20 s), or leave it.
+  - **Not taken from the appliance** (v2.5.1; the owner, 2026-12-25).
+    Through v2.5.0 a main-meter hold also ended at the first reading
+    after the appliance's own sensor had shown the drop. That sensor
+    does not say what the meter has seen:
+    - An air conditioner's falls with the command, not with the unit.
+      The living-room AC's read 0 W within a second of being shed, and
+      a fall of the AC's size came at the reading 20 or 25 s after it in
+      8 of its 13 sheds (in the others it had not started, or another
+      load moved at the same time). Twice in the eleven days of v2.4.0
+      (2026-12-18 16:54 and 2026-12-24 21:22 local) a reading 0.5 A
+      lower came first, with the AC's 6 A still in it: the hold ended
+      and the house was over its budget again. It was the last rung,
+      so nothing was shed for it
+      (`test_a_sensor_that_falls_with_the_command_ends_no_hold`).
+    - A tank shed moments after it came on has a sensor that never
+      rose: 8 of the 39 sheds of those days. The meter fell by the tank
+      5 to 10 s later (`test_a_shed_whose_sensor_never_rose_is_still_held`).
+
+    Checked on the recorded readings of the 33 over-budget passes that
+    shed something: without the sensor's word those two passes find no
+    second overload, and the other 31 come out as they did, to the
+    reading that ends the hold. A wait after the sensor's word long
+    enough for the AC leaves nothing of the 20 s. Do not put it back
+    for one meter or the other without a sensor known to speak after
+    the meter.
+  - `SHED_LANDING_SECONDS` can be shorter than an appliance takes: that
+    AC is still in the reading when its hold runs out. It is the last
+    rung there. Placed above another one, it could cost that one, on a
+    steady meter too since the look.
   - A rough simulation of landings (150,000 episodes a case; relay
-    loads, a 5 s meter, a made-up load model and a budget that does
-    not move, so the figures are an order of size and no more): with
-    two or three sheds in flight a needless further shed in 3.2 % of
-    episodes against 22.9 % for v2.4.0, and a needed shed judged late
-    in 1.6 % against 0.2 %; with one shed in flight every figure is
-    v2.4.0's.
-  - Tests: `tests/test_shed_landing.py` (46, the class alone; two
+    loads, a 5 s meter, a made-up load model, a budget that does not
+    move and no appliance's own sensor on either side, so the figures
+    are an order of size and no more): with two or three sheds in flight
+    a needless further shed in 3.2 % of episodes against 22.9 % for
+    v2.4.0, and a needed shed judged late in 1.6 % against 0.2 %; with
+    one shed in flight every figure is v2.4.0's.
+  - A closed loop through the whole balancer, v2.5.1 beside v2.5.0
+    (outside the repo; 1,200 seeded houses a setting: three appliances
+    that stop 1 to 25 s after the command, with sensors that follow at
+    once, then or late, other loads coming and going, a 5 or 10 s
+    meter that repeats itself; a made-up load model, so orders of size
+    again). Needless sheds, those of a house that was heading under the
+    arm level anyway: on the main meter 69 against 88 of about 2,890,
+    with people switching appliances back on 132 against 173 of about
+    4,370, without the sustained rule 0 against 19; on a judged input
+    17 against 25, 38 against 51 and 0 against 5, and with the supply
+    changing 22 against 29. Time over the budget: within 1.3 % on the
+    main meter, 6 to 22 % less on the input, where v2.5.0 sat over the
+    budget on a steady reading. Every house with a needless shed more
+    than in v2.5.0 was traced: a sustained shed not landed yet, a load
+    that went off after the last reading, a turn-on refused on that
+    reading which v2.5.0 let through at size 0, or the look with an
+    appliance vetoed seconds before still running.
+  - Tests: `tests/test_shed_landing.py` (44, the class alone; two
     run 3,000 random sequences beside a copy of v2.4.0's rule), the
     scenarios at the end of `tests/test_no_looping.py` (main meter) and
     the hold tests in `tests/test_input_meter.py`. Meter scenarios must
     stay clear of the sustained-load rule, which sheds on a judged load
     at or above the arm level for the dwell and looks like a hold
-    failing. 54 mutants of the class and its two call sites were run
-    in a copy outside the synced folder; one survives and is
-    equivalent: a later hold counting from above the level let into
-    the branch for one below it (nothing below the level has fallen,
-    so nothing is kept and the level stays). Run them one at a time:
-    two runs on one copy spoil each other's files.
+    failing. No timer runs by itself in a test unless it uses the
+    `live_timers` fixture (`tests/conftest.py`), which moves the event
+    loop's time with the clock. 87 mutants, 48 of the class and its
+    call sites and 39 of what v2.5.1 added around them, were run in
+    copies outside the synced folder. Four survive, each equivalent: a
+    later hold counting from above the level let into the branch for
+    one below it (nothing below the level has fallen, so nothing is
+    kept and the level stays); the handle of the look kept after it has
+    fired (cancelling it does nothing); and a sustained shed that
+    always sets a look, or cancels the one to come instead of moving it
+    on (the sustained rule's own timer brings a pass before either).
+    Run them one at a time in a copy: two runs on one copy spoil each
+    other's files.
   - Reviewed three times by fresh Opus workers, findings checked by a
     second agent. Round one, on the version that counted the whole
     fall: the lowered-budget regression above; a class docstring that
@@ -380,11 +493,29 @@ Production installs the fork through the Home Assistant Marketplace
     one cost was stated without its condition; a new test passed
     without the rule it named and another did not look at the second
     its text described. Worded and tested as above since, and the
-    same worker then confirmed each. Not run by any round, through the
-    balancer: an appliance turned on by hand and shed again within the 20 s, the
-    budget raised while holds stand, a turn-off that raises for one of
-    two sheds, the supply changing while input holds stand. Each is
-    covered on the class or by reading only.
+    same worker then confirmed each.
+  - v2.5.1 was reviewed three times, each time by three fresh workers
+    with their findings checked. Round one, on the change alone (the
+    sensor's word dropped): no pass when a hold runs out, a dip that
+    forgot a sustained shed and a turn-on sized at nothing, all three
+    under "Around the holds" above; a load going off beside a landing
+    (under the cost); a class docstring that named too few ways a hold
+    ends; two tests that did not show what they named. Round two, on
+    those fixes: a turn-on beside a second shed took the whole drop for
+    still in the reading when the meter had already shown it go, and
+    the pass after it gave another appliance back for that; three
+    sentences, here and in tests, wider than the code; a wrong figure
+    in a test's text; and no test of a turn-on whose sensor is still
+    winding down. The rest of what it ran came out as written here or
+    as in v2.5.0: the balancer disabled, unloaded or reloaded with a
+    look to come, the budget or the supply changed under a hold, a
+    battery trip, three mixed sheds, and a turn-off that raises for one
+    of two sheds. Round three, on the size an AC comes back on and the
+    release as a whole: no fault in the code; the room a less important
+    appliance can take meanwhile was not written down ("Restore size",
+    above); the release notes, the README and a line here said more than
+    the code does; and no test asked the cooldown timer or the pending
+    sensor for the new size.
 - The balancer's Enabled switch is kept in `entry.data`
   (`balancer_enabled`, an entity-owned key) since v2.4.0; the restored
   state is only a fallback.
@@ -415,9 +546,10 @@ Production installs the fork through the Home Assistant Marketplace
   typed while switching back to power reach the switch; the ceiling is
   checked when the budget is stored (`budget_too_large`). `tests/test_current_mode.py` re-runs 11 power-mode scenarios in
   current mode at 230 V; they must keep passing unchanged.
-- **Supply input meter** (v2.5.0, written 2026-12-24; not seen on
-  hardware or in a real frontend). Off unless switched on, on the
-  "Budget per supply" page; current mode with a variable budget only.
+- **Supply input meter** (v2.5.0, written 2026-12-24; armed in
+  production since 2026-12-25, no shed on it seen yet, nor its page in a
+  real frontend). Off unless switched on, on the "Budget per supply"
+  page; current mode with a variable budget only.
   - Why. A hybrid inverter adds solar and battery to what a generator
     gives, so the house can draw 20 A through the inverter while the
     generator supplies 6. The main meter (the larger of the inverter's
@@ -546,15 +678,11 @@ Production installs the fork through the Home Assistant Marketplace
       the landings of two sheds and after the second has landed
       (`test_a_load_arriving_between_two_landings_waits_for_the_holds`),
       and an expired hold may take another shed's landing with it: the
-      reading alone cannot say whose fall it was. The main meter's
-      holds also end on the appliance's own sensor; the input's do not.
-      Wiring that in was looked at and left for the owner to decide:
-      the input can lag the plug's sensor and then reads a shed's draw
-      with nothing held, it has no reading handler for the "one more
-      reading" rule, and an appliance without a sensor gains nothing.
-      The two cases seen on the main meter ("Sheds still landing")
-      speak against it: on 2026-12-24 the input read 20.6 A with the
-      shed AC still in it, over the 20 A budget once nothing is held.
+      reading alone cannot say whose fall it was. The appliance's own
+      sensor is not asked, here or on the main meter (the owner,
+      2026-12-25; "Not taken from the appliance", above): on 2026-12-24
+      the input read 20.6 A with the AC just shed still in it, over the
+      20 A budget had its sensor ended the hold.
     - A shed sent on a supply not judged on its input, seconds before
       the supply changes to one that is, gets no input hold.
     - An input fall short of half a shed's drop counts for nothing,
@@ -565,8 +693,7 @@ Production installs the fork through the Home Assistant Marketplace
       input over its budget meanwhile is judged that much lower
       (`test_an_input_fall_short_of_half_the_drop_lands_nothing`).
       Counting any fall as part of the landing was tried on both
-      meters and shed appliances for nothing. The main meter's
-      evidence would settle this too.
+      meters and shed appliances for nothing.
     - A hold owed cannot see a landing it missed. Where the input's
       first reading back already shows the shed, the hold stands for
       what is left of its `SHED_LANDING_SECONDS` and takes the drop
@@ -574,16 +701,16 @@ Production installs the fork through the Home Assistant Marketplace
       long
       (`test_a_hold_owed_runs_out_its_time_on_a_reading_that_shows_the_shed`).
       Without the hold the other order, a reading from before the
-      appliance reacted, shed an appliance for nothing. Telling the
-      two apart needs the main meter's evidence, the same open
-      question as three bullets up.
+      appliance reacted, shed an appliance for nothing, and the input
+      alone cannot tell the two apart.
   - Built on the defaults proposed to the owner on 2026-12-24, which he
-    has not confirmed one by one (he approved the design and the page):
+    has not confirmed one by one (he approved the design and the page,
+    and had the page filled in production on 2026-12-25):
     an unreadable input falls back to the whole house with one problem
     notification; a budget typed on the budget number still limits the
     judged supply's input; no instant output-limit check for supplies
     not judged on their input.
-  - Tests: `tests/test_input_meter.py` (145 cases, the engine) and
+  - Tests: `tests/test_input_meter.py` (153 cases, the engine) and
     `tests/test_input_meter_flow.py` (60, the options flow). Each guard
     was mutated in a copy outside the synced folder; the survivors were
     judged equivalent and are named here:
@@ -709,6 +836,13 @@ Production installs the fork through the Home Assistant Marketplace
     (`appliance_entities.py`, `async_added_to_hass` returns before
     registering the relink listeners) never links if a device appears
     later; a reload fixes it.
+  - A resistive load with a fixed draw is given back on what it drew when
+    it was shed, and its turn-on is counted at the fixed draw. One shed on
+    a level far below that can go again at once, as the AC did before
+    v2.5.1. So can an AC set up in power mode: the form has no load type
+    there, and it counts as resistive (one given the constant-power type
+    while measuring in amps keeps it, and the rule with it, after a switch
+    to power). Learning the draw avoids both.
   - The budget number (`number.py`) caps at 20000 and shows W in power
     mode, although the budget is compared against VA as well.
   - Diagnostics redact entity ids held as values, not the ones used as
