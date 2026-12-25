@@ -1892,7 +1892,7 @@ class PowerLoadBalancer:
                 "unknown",
                 "unavailable",
             )
-            await self._handle_appliance_turn_on(entity_id, veto=not reappeared)
+            await self._handle_appliance_turn_on(entity_id, reappeared=reappeared)
         elif not is_now_active and was_active:
             self._handle_appliance_turn_off(entity_id)
         if not is_now_active:
@@ -1901,7 +1901,7 @@ class PowerLoadBalancer:
         self._request_pass()
 
     async def _handle_appliance_turn_on(
-        self, entity_id: str, *, veto: bool = True
+        self, entity_id: str, *, reappeared: bool = False
     ) -> None:
         """
         Handle an appliance being turned on.
@@ -1914,13 +1914,19 @@ class PowerLoadBalancer:
         meter cannot be trusted either: the load it would be judged against
         is whatever the meter last said, and a house that has gone quiet
         since would still look full.
+
+        One that only reappeared adds nothing to the estimate either: what it
+        draws is in the meter's reading already, and counted on top of it the
+        house could look over its budget and a running appliance was shed.
         """
         own_restore = self._appliance_controller.consume_own_restore(entity_id)
         # Held for the battery, nothing comes on: not a person's turn-on, and
         # not a restore of the balancer's own either. One of those can only
         # arrive here if it was on its way when the hold began.
         refused = (
-            self._enabled and veto and bool(self._appliance_controller.battery_hold)
+            self._enabled
+            and not reappeared
+            and bool(self._appliance_controller.battery_hold)
         )
         self._appliance_controller.remove_from_balanced_off(entity_id)
         if not own_restore:
@@ -1957,7 +1963,7 @@ class PowerLoadBalancer:
                 )
 
                 if (
-                    veto
+                    not reappeared
                     and not own_restore
                     and not self._check_meter_stale()
                     and self.get_total_house_power() + power_to_add
@@ -1982,10 +1988,13 @@ class PowerLoadBalancer:
                 # can have shown this one go.
                 held_off = self._shed_pending()
                 self._note_shed_in_flight(entity_id, 0)
-                self._power_monitor.update_power_estimates(sensor_config, power_to_add)
-                self._power_monitor.reduce_estimated_power(
-                    held_off - self._shed_pending()
-                )
+                if not reappeared or own_restore:
+                    self._power_monitor.update_power_estimates(
+                        sensor_config, power_to_add
+                    )
+                    self._power_monitor.reduce_estimated_power(
+                        held_off - self._shed_pending()
+                    )
                 self._request_pass()
                 break
 

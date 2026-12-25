@@ -155,9 +155,14 @@ Production installs the fork through the Home Assistant Marketplace
   learned (95th percentile of the last 500 running readings >= 50 W, used
   from 20) or fixed per appliance; no `power_draw_mode` means fixed when a
   nameplate is set. Balancing pauses while the meter is silent 5 minutes
-  or is unknown/unavailable (silently before its first valid reading),
-  on the meter path and the cooldown timer alike, and a person's turn-on
-  is not vetoed during the pause (v2.2.2). A restore stays
+  or is unknown/unavailable (silently before its first valid reading,
+  unless the configured meter does not exist at all), on the meter path
+  and the cooldown timer alike, and a person's turn-on is not vetoed
+  during the pause (v2.2.2). An appliance that only came back from
+  unavailable is not vetoed, and since v2.5.2 adds nothing to the load
+  estimate either: its draw is in the reading already, and counted twice
+  it shed a tank in a house within one appliance of its budget. A restore
+  stays
   reserved until its own sensor shows the draw: settling reads the raw
   sensor, never the nameplate/learned fallback, and never the estimate a
   turn-on leaves in the sensor's place (`PowerMonitor.get_measured_power`

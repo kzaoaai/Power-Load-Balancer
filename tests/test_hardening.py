@@ -80,6 +80,53 @@ async def test_an_appliance_coming_back_from_unavailable_is_not_vetoed(
     assert world.of(UPSTAIRS) == [], "switched off a tank that only reconnected"
 
 
+@pytest.mark.parametrize("draws", [TANK_VA, 0])
+async def test_an_appliance_coming_back_adds_nothing_to_the_meter(  # noqa: PLR0913, PLR0917
+    hass, world, clock, setup_balancer, register_shed_platform, draws
+):
+    """
+    Its draw is in the reading already, running or idle (plb25-2).
+
+    Skipping the veto was not enough: the draw was still added to the
+    estimate, 6500 + 2050 over the budget of 8000, and the pass that followed
+    shed a tank in a house that was not over it.
+    """
+    register_shed_platform(UPSTAIRS, DOWNSTAIRS)
+    entry = await setup_balancer(
+        power_sensors=ladder(upstairs_nameplate=TANK_VA),
+        sustained_shedding_enabled=False,
+    )
+    on = {"operation_list": ["electric", "off"]}
+    hass.states.async_set(UPSTAIRS, "electric", on)
+    hass.states.async_set(DOWNSTAIRS, "electric", on)
+    hass.states.async_set(UPSTAIRS_POWER, str(draws), {"unit_of_measurement": "W"})
+    await hold(hass, 6500, 20, clock)
+    world.clear()
+
+    hass.states.async_set(UPSTAIRS, "unavailable", {})
+    await hass.async_block_till_done()
+    hass.states.async_set(UPSTAIRS, "electric", on)
+    await hass.async_block_till_done()
+
+    assert world.calls == [], "shed for a draw the meter had already counted"
+    assert balancer_of(hass, entry).get_total_house_power() == 6500
+
+
+async def test_a_restore_seen_only_as_a_return_still_counts(
+    hass, world, clock, setup_balancer, register_shed_platform
+):
+    """The balancer switched that one on itself: the meter has yet to show it."""
+    register_shed_platform(UPSTAIRS, DOWNSTAIRS)
+    entry = await setup_balancer(power_sensors=ladder(upstairs_nameplate=TANK_VA))
+    balancer = balancer_of(hass, entry)
+    hass.states.async_set(UPSTAIRS, "unavailable", {})
+    await hold(hass, 3000, 20, clock)
+    balancer._appliance_controller.note_own_restore(UPSTAIRS)
+    hass.states.async_set(UPSTAIRS, "electric", {"operation_list": ["electric", "off"]})
+    await hass.async_block_till_done()
+    assert balancer.get_total_house_power() == 3000 + TANK_VA
+
+
 async def test_a_tank_shed_by_mode_is_restored_by_mode(
     hass, world, clock, setup_balancer, register_shed_platform
 ):
