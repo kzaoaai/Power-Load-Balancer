@@ -77,14 +77,31 @@ Production installs the fork through the Home Assistant Marketplace
 
 ## Current state and open items
 
-- Latest release: **v2.5.2** (2026-12-25): four fixes from a review, each
+- Latest release: **v2.6.0** (2026-12-26): **"Unable to shed" past the full
+  budget** (owner's decision, 2026-12-25). Before it only the sustained rule sent
+  it, and the worse case left a log line. `_track_unshed_overload` follows
+  it at the end of every pass, and a timer sends one problem notice after
+  `UNSHED_NOTICE_SECONDS` (30 s) over the full budget with nothing to
+  shed; a timer, because a meter that goes on reading the same brings no
+  pass. A shed starts the wait again. The episode ends after
+  `UNSHED_EPISODE_END_SECONDS` (5 min) in which no pass found the load over
+  the full budget, a dark meter included, so a load swinging across it is
+  one notice; time at the sustained rule's level counts as within, since a
+  later overload must not go unsaid. Inside an episode the sustained rule's
+  own "Unable to shed" is written to the event log only (`RECORD_ONLY`).
+  Both figures are the author's choice, not measured. A stale meter or the
+  balancer switched off stops the wait. With the supply's input lost the
+  notice says it was judged on the whole house. Known: any reading within
+  the budget starts the 30 s again, so a load over it in shorter stretches
+  is said by the sustained rule or, with that off, not at all. Reviewed by
+  a fresh agent (the outage, the lost input). Pinned in
+  `tests/test_unshed_overload.py`; not seen on hardware.
+- **v2.5.2** (2026-12-25): four fixes from a review, each
   described where it belongs: a budget raise keeps its timer through a
   change of supply ("Budget"), a shed that lands after its call failed is
   given back, an appliance that only came back adds nothing to the load
   estimate, and the repair for a missing entity says what that costs. Not
-  yet installed in production, none of it seen on hardware. Open, the
-  owner's decision: a notification when the house is over its budget and
-  nothing is left to shed (today only a log line).
+  seen on hardware.
 - **v2.5.1** (2026-12-25): an appliance's own sensor no
   longer ends a hold on the main meter, what the review of that change
   found around the holds is fixed with it ("Sheds still landing", below),
