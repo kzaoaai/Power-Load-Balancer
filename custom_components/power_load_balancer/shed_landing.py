@@ -52,11 +52,11 @@ class LandingHolds:
     take less off a reading than the old rule did: no appliance is shed
     that it would have spared.
 
-    A hold also ends by itself when it is SHED_LANDING_SECONDS old, and
-    when its owner reports it landed on other evidence (`landed`).
-    Either lowers the level by its drop, on the reckoning that it
-    landed: if it did not, the reading stands above the new level and
-    its draw is judged again.
+    A hold also ends by itself when it is SHED_LANDING_SECONDS old. That
+    lowers the level by its drop, on the reckoning that it landed: if it
+    did not, the reading stands above the new level and its draw is
+    judged again. Nothing but the meter and the time counts as a shed
+    landing; one taken back is forgotten (`forget`).
 
     Where this differs from the old rule it holds more, never less,
     for no longer than SHED_LANDING_SECONDS from the last shed. So a
@@ -74,12 +74,11 @@ class LandingHolds:
       level and the meter's last reading, which is never above the
       figure it was noted on, where the old rule counted it from. It
       can so stand to the end of its time where the old rule ended it,
-      also once it is alone again: after a later shed on a
-      fall that was no landing, after a hold beside it is taken out as
-      landed or past its time, or when it was itself noted above the
-      reading. Where a hold runs out after another shed's landing, that
-      one stays held until its own time is up: the reading cannot say
-      whose fall it was.
+      also once it is alone again: after a later shed on a fall that
+      was no landing, after a hold beside it has run out, or when it
+      was itself noted above the reading. Where a hold runs out after
+      another shed's landing, that one stays held until its own time
+      is up: the reading cannot say whose fall it was.
     - A hold noted on an estimate below the meter's reading counts from
       there. If it lands before whatever cut the estimate and the
       reading stays above every hold's test, that fall counts for
@@ -90,6 +89,9 @@ class LandingHolds:
     What the old rule got wrong the other way is unchanged: a fall of
     half a drop by another load still ends a lone hold with its
     appliance drawing, and so does the time limit on a slow appliance.
+    With several held, another load going off as one of them lands
+    counts towards the drops still to come, and that much less is held
+    than will still come off: the reading cannot say whose fall it was.
 
     `__bool__` does not look at the clock: a hold past its time still
     counts as held until the next look (`observe`, `pending`). The old
@@ -181,11 +183,6 @@ class LandingHolds:
         self._holds.pop(entity_id, None)
         if not self._holds:
             self.clear()
-
-    def landed(self, entity_id: str) -> None:
-        """End a hold taken as landed, and lower the level by its drop."""
-        self._take_out(entity_id)
-        self._settle()
 
     def observe(self, reading: float, now: float) -> None:
         """Take a reading of the meter the holds are for."""

@@ -122,6 +122,27 @@ def clock(hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch) -> Clock:
 
 
 @pytest.fixture
+def live_timers(
+    hass: HomeAssistant, clock: Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    Move the event loop's time with the clock, so that timers run when due.
+
+    For tests about when a timer runs. Without it the clock moves alone, and
+    a test fires the timers itself, due or not.
+    """
+    loop_time, start, advance = hass.loop.time, clock.now, clock.advance
+    monkeypatch.setattr(hass.loop, "time", lambda: loop_time() + clock.now - start)
+
+    async def _advance(seconds: float) -> None:
+        await advance(seconds)
+        # The timers have only just run: wait for what they started as well.
+        await hass.async_block_till_done()
+
+    monkeypatch.setattr(clock, "advance", _advance)
+
+
+@pytest.fixture
 def world(hass: HomeAssistant, recorder: ServiceRecorder):
     """Build a house: a main meter, two tanks and a plain switch, all idle."""
     hass.states.async_set(

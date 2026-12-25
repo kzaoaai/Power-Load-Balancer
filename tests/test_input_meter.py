@@ -34,6 +34,7 @@ from custom_components.power_load_balancer.const import (
     DOMAIN,
     NOTIFY_PROBLEM,
     SHED_LANDING_SECONDS,
+    SUSTAINED_ESCALATION_DWELL_SECONDS,
     UNAVAILABLE_DEBOUNCE_SECONDS,
 )
 from custom_components.power_load_balancer.diagnostics import (
@@ -905,6 +906,104 @@ async def test_the_input_hold_ends_by_time(hass, world, clock, balancer_setup):
     assert _sheds(world) == [LOAD_A]
     await clock.advance(SHED_LANDING_SECONDS + 1)
     await _main(hass, 17.7)
+    assert _sheds(world) == [LOAD_A, LOAD_B]
+
+
+@pytest.mark.usefixtures("live_timers")
+async def test_a_steady_input_is_judged_again_when_its_hold_runs_out(
+    hass, world, clock, balancer_setup
+):
+    """
+    The look at the end of a hold comes for one on the input alone too.
+
+    The main meter has shown Load A gone, the input goes on reading 26 A.
+    Nothing reports a change any more, and 20 s later its hold is up.
+    """
+    await _overload(hass, balancer_setup, world)
+    await _main(hass, 17.6)
+    await clock.advance(SHED_LANDING_SECONDS - 1)
+    assert _sheds(world) == [LOAD_A]
+    await clock.advance(2)
+    assert _sheds(world) == [LOAD_A, LOAD_B]
+
+
+@pytest.mark.usefixtures("live_timers")
+async def test_the_look_waits_for_a_sustained_shed_as_well(
+    hass, world, clock, balancer_setup
+):
+    """
+    What goes for the sustained load needs its time to land too.
+
+    Load A goes for 28 A. The 19.6 A left are over the 18 A the sustained
+    rule arms at, so Load B follows 15 s later. When the hold of Load A is
+    up the input still reads 28 A, with Load B on its way off it: judged
+    then, Load C would go for a house on its way to 14.2 A.
+    """
+    await _setup_three(hass, balancer_setup)
+    await _both(hass, 28, 28)
+    assert _sheds(world) == [LOAD_A]
+    await clock.advance(SUSTAINED_ESCALATION_DWELL_SECONDS)
+    assert _sheds(world) == [LOAD_A, LOAD_B]
+    await clock.advance(SHED_LANDING_SECONDS - SUSTAINED_ESCALATION_DWELL_SECONDS + 2)
+    await _both(hass, 14.2, 14.2)
+    await clock.advance(SHED_LANDING_SECONDS)
+    assert _sheds(world) == [LOAD_A, LOAD_B]
+
+
+@pytest.mark.usefixtures("live_timers")
+@pytest.mark.parametrize(
+    ("source", "sheds"),
+    [("Generator", [LOAD_A]), ("Battery", [LOAD_A, LOAD_B])],
+    ids=["judged-on-it", "not-judged-on-it"],
+)
+async def test_an_input_from_before_the_shed_holds_the_look_back(  # noqa: PLR0913, PLR0917
+    hass, world, clock, balancer_setup, source, sheds
+):
+    """
+    The look needs a report from after the shed of every meter it judges.
+
+    37 A is over the output limit on the generator and over the battery's
+    own 36 A. The main meter goes on reporting it, the input has not
+    reported since before the shed. The generator is judged on both, so
+    nothing more is shed until the next reading; the battery is not.
+    """
+    await balancer_setup(source=source, sustained_shedding_enabled=False)
+    await _main(hass, 37)
+    assert _sheds(world) == [LOAD_A]
+    hass.states.async_set(
+        INPUT, "4", AMPS, timestamp=time.time() - SHED_LANDING_SECONDS - 1
+    )
+    await clock.advance(SHED_LANDING_SECONDS + 1)
+    assert _sheds(world) == sheds
+    await _main(hass, 37.01)
+    assert _sheds(world) == [LOAD_A, LOAD_B]
+
+
+@pytest.mark.parametrize(
+    ("over", "after"),
+    [((21, 21), (19, 19)), ((37, 2), (34, 2))],
+    ids=["on-the-input", "on-the-output-limit"],
+)
+async def test_a_shed_that_was_not_enough_is_followed_once_its_hold_ends(  # noqa: PLR0913, PLR0917
+    hass, world, clock, balancer_setup, over, after
+):
+    """
+    A dip that is only the hold does not start the 120 s over.
+
+    Load A goes for 21 A on the input, or for 37 A on the whole house, and
+    the reading stays over the level the sustained rule arms at (18 A and
+    32.4 A). Less the 8.4 A held it is under it for 20 s. Load B follows
+    15 s after the first look past that, as after any shed.
+    """
+    await balancer_setup(supply_input=2)
+    await _both(hass, *over)
+    assert _sheds(world) == [LOAD_A]
+    main, supply_input = after
+    await clock.advance(2)
+    for second in range(2, 38, 5):
+        assert _sheds(world) == [LOAD_A], second
+        await _both(hass, main + 0.01 * (second % 2), supply_input)
+        await clock.advance(5)
     assert _sheds(world) == [LOAD_A, LOAD_B]
 
 
@@ -2070,6 +2169,33 @@ async def test_a_turn_on_by_hand_during_an_input_hold_is_judged_with_it(
     hass.states.async_set(LOAD_C, "on")
     await hass.async_block_till_done()
     assert _sheds(world) == [LOAD_A]
+
+
+@pytest.mark.parametrize("main", [17.5, 12.6], ids=["on-both-meters", "on-the-input"])
+async def test_a_load_its_owner_keeps_is_not_held_off_the_input(
+    hass, world, balancer_setup, main
+):
+    """
+    A shed taken back never lands on the input either.
+
+    Load A is shed at 21 A, another load goes off (17.5 A) and Load A is
+    switched back on by hand. What was held is its own draw, so the input
+    is heading for the 17.5 A it reads, under 18 A, and it stays on. 20.5 A
+    is then over the 20 A budget. With its 8.4 A still held that read as
+    12.1 A for the rest of the 20 s, whether or not the main meter had
+    shown the shed.
+    """
+    entry = await balancer_setup()
+    await _both(hass, 21, 21)
+    assert _sheds(world) == [LOAD_A]
+    await _run_load(hass, LOAD_A, on=False)
+    await _both(hass, main, 17.5)
+    await _run_load(hass, LOAD_A, on=True)
+    assert _sheds(world) == [LOAD_A]
+    judged = balancer_of(hass, entry).get_total_house_power()
+    assert judged == pytest.approx(17.5 * 230)
+    await _both(hass, 20.5, 20.5)
+    assert _sheds(world) == [LOAD_A, LOAD_A]
 
 
 # O. The input sensor has to say it measures current

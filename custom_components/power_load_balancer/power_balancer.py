@@ -105,6 +105,7 @@ from .const import (
     RECORD_ONLY,
     RESTORE_MARGIN_FRACTION,
     RESTORE_UNKNOWN_SIZE_FRACTION,
+    SHED_LANDING_SECONDS,
     SHED_RETRY_MAX_SECONDS,
     SHED_RETRY_SECONDS,
     SHED_STORE_VERSION,
@@ -173,6 +174,8 @@ class PowerLoadBalancer:
     _sustained_check_unsub: Callable[[], None] | None
     _reported_sustained_failure: bool
     _below_arm_since: float | None
+    _dip_read: bool
+    _landing_check_unsub: Callable[[], None] | None
     _unavailable_entities: dict[str, dict[str, Any]]
     _not_registered_entities: set[str]
     _availability_events: list[dict[str, Any]]
@@ -256,6 +259,8 @@ class PowerLoadBalancer:
         self._sustained_check_unsub = None
         self._reported_sustained_failure = False
         self._below_arm_since = None
+        self._dip_read = False
+        self._landing_check_unsub = None
         self._unverified_sheds: set[str] = set()
         self._estimate_cuts: dict[str, float] = {}
         self._seen_valid: set[str] = set()
@@ -1469,6 +1474,7 @@ class PowerLoadBalancer:
                 "_current_sensors_unsub",
                 "_battery_unsub",
                 "_battery_check_unsub",
+                "_landing_check_unsub",
             ):
                 unsub = getattr(self, listener)
                 if unsub:
@@ -1568,6 +1574,46 @@ class PowerLoadBalancer:
         """Re-run the balance check when the sustained dwell may have elapsed."""
         self._sustained_check_unsub = None
         self.async_check_and_balance()
+
+    def _schedule_landing_check(self) -> None:
+        """
+        Look at the reading again once the shed just sent has had its time.
+
+        A shed no meter shows is held off the reading for
+        SHED_LANDING_SECONDS. Only a pass acts on that time running out,
+        and a meter that goes on reading the same brings none: the house
+        would stay over its budget until some reading moved. A later shed
+        moves the look on; the holds before it have run out by then too.
+        """
+        if self._landing_check_unsub is not None:
+            self._landing_check_unsub()
+        self._landing_check_unsub = async_call_later(
+            self.hass, SHED_LANDING_SECONDS + 1, self._handle_landing_check_timer
+        )
+
+    @callback
+    def _handle_landing_check_timer(self, _now: Any) -> None:
+        """
+        Judge the reading again, where it is one from after the shed.
+
+        Whether a shed is still held is not asked: a hold past its time
+        goes with the first look at the judged load, and that need not
+        have been a pass. A meter that reports more slowly than
+        SHED_LANDING_SECONDS, or only what changes, can still be showing
+        the house from before the shed, and the next appliance would go
+        for that. Its next change is waited for.
+        """
+        self._landing_check_unsub = None
+        meters = [self._main_power_sensor_entity_id]
+        if self._input_sensor is not None and self._input_judgement() is not None:
+            meters.append(self._input_sensor)
+        states = [self.hass.states.get(meter) for meter in meters]
+        if all(
+            state is not None
+            and wall_time() - state.last_reported_timestamp < SHED_LANDING_SECONDS
+            for state in states
+        ):
+            self.async_check_and_balance()
 
     @property
     def power_budget(self) -> float:
@@ -1762,8 +1808,7 @@ class PowerLoadBalancer:
         def _after_reading() -> None:
             if is_meter:
                 self._appliance_controller.note_meter_reading(
-                    self._power_monitor.get_total_house_power(),
-                    self._measured_power_for_appliance,
+                    self._power_monitor.get_total_house_power()
                 )
             self._request_pass()
 
@@ -1860,9 +1905,15 @@ class PowerLoadBalancer:
 
         for sensor_config in self._monitored_sensors:
             if sensor_config.get(CONF_APPLIANCE) == entity_id:
-                power_to_add = self._power_monitor.calculate_sensor_power(
-                    sensor_config
-                ) or self._appliance_controller.get_reference_power(entity_id)
+                # On again with its own shed still held off the main meter:
+                # its draw has not left that reading, and it is taken as at
+                # least the drop held, whatever its sensor shows yet.
+                held = self._appliance_controller.shed_held(entity_id)
+                power_to_add = max(
+                    self._power_monitor.calculate_sensor_power(sensor_config)
+                    or self._appliance_controller.get_reference_power(entity_id),
+                    held,
+                )
 
                 if (
                     veto
@@ -1883,7 +1934,19 @@ class PowerLoadBalancer:
                     )
                     return
 
+                # It stays on, so its shed lands on no meter any more, and a
+                # hold would hide the draw of an appliance that is running.
+                # The house is judged at what it was plus the appliance.
+                # Ending the hold puts back what the reading still has of
+                # its draw, and only the rest is new to the estimate. That is
+                # not always the drop held: beside another shed, the meter
+                # can have shown this one go.
+                held_off = self._shed_pending()
+                self._note_shed_in_flight(entity_id, 0)
                 self._power_monitor.update_power_estimates(sensor_config, power_to_add)
+                self._power_monitor.reduce_estimated_power(
+                    held_off - self._shed_pending()
+                )
                 self._request_pass()
                 break
 
@@ -1920,9 +1983,7 @@ class PowerLoadBalancer:
 
     def _shed_pending(self) -> float:
         """Return the draw of over-budget sheds the meter does not show yet."""
-        return self._appliance_controller.shed_pending_power(
-            self._measured_power_for_appliance
-        )
+        return self._appliance_controller.shed_pending_power()
 
     @callback
     def _restore_load(self) -> float:
@@ -2146,7 +2207,7 @@ class PowerLoadBalancer:
         Hold a shed's drop off the input reading until the input shows it.
 
         The controller's hold covers the main meter and ends on the main
-        meter's evidence. Where the two meters report apart, the main
+        meter's readings. Where the two meters report apart, the main
         meter can show a shed while the input still reads what it did
         before it, and that old reading, over the budget, shed a second
         appliance. So the input gets holds of its own, judged by the
@@ -2773,6 +2834,68 @@ class PowerLoadBalancer:
             )
         return dwell_seconds
 
+    def _load_as_read(self) -> float:
+        """Return the judged load with no shed held off either meter."""
+        return self._judged_load(
+            self._power_monitor.get_total_house_power(),
+            against_full=False,
+            input_hold=False,
+        )
+
+    def _note_sustained_dip(self, current_total_power: float) -> None:
+        """
+        Take in a look at a load below the effective budget.
+
+        The tracking stays armed through a dip shorter than
+        SUSTAINED_DISARM_GRACE_SECONDS, and a check is scheduled for the
+        end of that. Whether the meters read below it too, or only a
+        shed held off them does, is kept for `_disarm_after_dip`.
+        """
+        read_below = self._load_as_read() < self.effective_budget
+        if self._sustained_since is None:
+            self._below_arm_since = None
+            if read_below:
+                self._last_sustained_shed_at = None
+            return
+        now = monotonic()
+        self._dip_read = read_below
+        if self._below_arm_since is None:
+            self._below_arm_since = now
+            _LOGGER.debug(
+                "Sustained-load dip: load %s W below effective budget "
+                "%s W; disarming in %s s unless it recovers",
+                current_total_power,
+                round(self.effective_budget),
+                SUSTAINED_DISARM_GRACE_SECONDS,
+            )
+        if now - self._below_arm_since >= SUSTAINED_DISARM_GRACE_SECONDS:
+            _LOGGER.debug(
+                "Sustained-load tracking disarmed: load stayed below the "
+                "effective budget of %s W for %s s",
+                round(self.effective_budget),
+                SUSTAINED_DISARM_GRACE_SECONDS,
+            )
+            self._disarm_after_dip()
+        else:
+            self._schedule_sustained_check(
+                SUSTAINED_DISARM_GRACE_SECONDS - (now - self._below_arm_since)
+            )
+
+    def _disarm_after_dip(self) -> None:
+        """
+        Disarm sustained tracking after a dip below the effective budget.
+
+        The last shed is forgotten with it, and the next one waits the
+        full dwell. Not where the meters did not read below it at the
+        last look: the dip is then that shed held off them. A load still
+        there when the hold ends says the shed was not enough, and the
+        next one waits the escalation dwell, as after any shed. The first
+        reading below forgets it after all (`_note_sustained_dip`).
+        """
+        last_shed = None if self._dip_read else self._last_sustained_shed_at
+        self._reset_sustained_tracking()
+        self._last_sustained_shed_at = last_shed
+
     def _update_sustained_state(self, current_total_power: float) -> bool:
         """
         Track how long the load has stayed at or above the effective budget.
@@ -2810,31 +2933,7 @@ class PowerLoadBalancer:
             return False
 
         if current_total_power < self.effective_budget:
-            if self._sustained_since is None:
-                self._below_arm_since = None
-                return False
-            now = monotonic()
-            if self._below_arm_since is None:
-                self._below_arm_since = now
-                _LOGGER.debug(
-                    "Sustained-load dip: load %s W below effective budget "
-                    "%s W; disarming in %s s unless it recovers",
-                    current_total_power,
-                    round(self.effective_budget),
-                    SUSTAINED_DISARM_GRACE_SECONDS,
-                )
-            if now - self._below_arm_since >= SUSTAINED_DISARM_GRACE_SECONDS:
-                _LOGGER.debug(
-                    "Sustained-load tracking disarmed: load stayed below the "
-                    "effective budget of %s W for %s s",
-                    round(self.effective_budget),
-                    SUSTAINED_DISARM_GRACE_SECONDS,
-                )
-                self._reset_sustained_tracking()
-            else:
-                self._schedule_sustained_check(
-                    SUSTAINED_DISARM_GRACE_SECONDS - (now - self._below_arm_since)
-                )
+            self._note_sustained_dip(current_total_power)
             return False
 
         now = monotonic()
@@ -2848,7 +2947,7 @@ class PowerLoadBalancer:
                 "no sensor updates; starting a fresh episode",
                 SUSTAINED_DISARM_GRACE_SECONDS,
             )
-            self._reset_sustained_tracking()
+            self._disarm_after_dip()
         self._below_arm_since = None
         if self._sustained_since is None:
             self._sustained_since = now
@@ -3376,10 +3475,18 @@ class PowerLoadBalancer:
         )
 
     def _cut_estimate(self, entity_id: str, expected_drop: float) -> None:
-        """Lower the estimate until the next reading; a drop of 0 undoes it."""
+        """
+        Lower the estimate until the next reading; a drop of 0 undoes it.
+
+        Nothing is held for this shed, so a look still to come for an
+        earlier one waits for it to land as well: a reading with this
+        appliance still in it would cost the next one.
+        """
         if expected_drop > 0:
             self._estimate_cuts[entity_id] = expected_drop
             self._power_monitor.reduce_estimated_power(expected_drop)
+            if self._landing_check_unsub is not None:
+                self._schedule_landing_check()
         else:
             self._power_monitor.reduce_estimated_power(
                 -self._estimate_cuts.pop(entity_id, 0.0)
@@ -3391,6 +3498,8 @@ class PowerLoadBalancer:
             entity_id, expected_drop, self._power_monitor.get_total_house_power()
         )
         self._note_input_shed(entity_id, expected_drop)
+        if expected_drop > 0:
+            self._schedule_landing_check()
 
     def _get_effective_budget(self) -> float:
         """Return the current effective budget for restore headroom checks."""

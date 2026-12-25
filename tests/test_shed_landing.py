@@ -52,7 +52,7 @@ class _OneByOne:
             self.holds[entity_id] = (watts, reading, now)
 
     def drop(self, entity_id: str) -> None:
-        """End a hold, landed or taken back."""
+        """End the hold of a shed that is taken back."""
         self.holds.pop(entity_id, None)
 
     def observe(self, reading: float, now: float) -> None:
@@ -174,6 +174,20 @@ def test_the_second_of_two_landing_first_leaves_the_first_held() -> None:
     holds = _two()
     assert _judged(holds, 24.6, 1.0) == pytest.approx(16.2)
     assert holds.pending(1.0) == pytest.approx(8.4)
+
+
+def test_a_load_going_off_beside_a_landing_counts_as_the_other_landing() -> None:
+    """
+    The cost of one reading for two sheds, on the early side.
+
+    Load A (8.4 A) lands and another load of 2 A goes off with it. Load B's
+    5.4 A is all still to come, and 3.4 A of it is held: the reading meets
+    both tests, and cannot say whose fall the 2 A were.
+    """
+    holds = _two()
+    assert _judged(holds, 19.6, 1.0) == pytest.approx(16.2)
+    assert holds.pending(1.0) == pytest.approx(3.4)
+    assert holds.entities() == [A, B]
 
 
 @pytest.mark.parametrize(("reading", "ended"), [(19.75, False), (19.5, True)])
@@ -318,18 +332,19 @@ def test_a_hold_taken_out_moves_what_fell_before_a_later_one() -> None:
     A landing that left the level no longer counts as fallen before.
 
     Load A (8.4 A) has landed when Load C (4 A) is shed, so Load C counts
-    from 8.4 A down. Load A is then reported landed and the level goes
-    down by its drop. Load C landing, 4 A below the new level, is its
-    own landing, and Load B's 9 A is what is left.
+    from 8.4 A down. Load A's time then runs out and the level goes down
+    by its drop. Load C landing, 4 A below the new level, is its own
+    landing, and Load B's 9 A is what is left.
     """
     holds = LandingHolds()
     holds.add(A, 8.4, 40.0, 0.0)
-    holds.add(B, 9.0, 40.0, 0.0)
-    holds.observe(31.6, 1.0)
-    holds.add(C, 4.0, 31.6, 2.0)
-    holds.landed(A)
+    holds.add(B, 9.0, 40.0, 5.0)
+    holds.observe(31.6, 6.0)
+    holds.add(C, 4.0, 31.6, 7.0)
+    holds.observe(31.6, SHED_LANDING_SECONDS)
+    assert holds.entities() == [B, C]
     assert holds.level == pytest.approx(31.6)
-    assert _judged(holds, 27.6, 3.0) == pytest.approx(27.6 - 9.0)
+    assert _judged(holds, 27.6, SHED_LANDING_SECONDS + 1) == pytest.approx(27.6 - 9.0)
 
 
 def test_a_hold_taken_out_takes_a_later_ones_reading_down_with_it() -> None:
@@ -525,45 +540,19 @@ def test_a_look_after_an_expiry_judges_the_holds_that_stay() -> None:
     assert not holds
 
 
-def test_a_hold_reported_landed_takes_its_drop_off_the_level() -> None:
-    """The reading that showed it landing is not the other shed's landing."""
-    holds = _two()
-    holds.observe(21.6, 1.0)
-    holds.landed(A)
-    assert holds.entities() == [B]
-    assert holds.level == pytest.approx(21.6)
-    assert holds.pending(1.0) == pytest.approx(5.4)
+def test_a_shed_landing_after_its_time_does_not_end_the_others_hold() -> None:
+    """
+    A slow appliance's draw is judged again until the meter catches up.
 
-
-def test_a_hold_reported_landed_before_the_meter_shows_it() -> None:
-    """Its draw is judged again until the meter catches up."""
-    holds = _two()
-    holds.landed(A)
-    assert _judged(holds, 30.0, 1.0) == pytest.approx(30.0 - 5.4)
-    assert _judged(holds, 21.6, 2.0) == pytest.approx(21.6 - 5.4)
-
-
-def test_the_holds_that_stay_are_judged_when_one_is_reported_landed() -> None:
-    """Load A reported landed leaves Load B covered by the same reading."""
-    holds = LandingHolds()
-    holds.add(A, 5.4, 30.0, 0.0)
-    holds.add(B, 8.4, 30.0, 0.0)
-    holds.observe(19.5, 1.0)
-    assert holds
-    holds.landed(A)
-    assert not holds
-    assert holds.level is None
-
-
-def test_the_last_hold_reported_landed_starts_afresh() -> None:
-    """Nothing held means no level either."""
+    Load A runs on past its time. The level is already down by its 8.4 A
+    when the meter falls by them, so Load B's 5.4 A stays held.
+    """
     holds = LandingHolds()
     holds.add(A, 8.4, 30.0, 0.0)
-    holds.landed(A)
-    assert not holds
-    assert holds.level is None
-    holds.landed(A)
-    assert not holds
+    holds.add(B, 5.4, 30.0, 5.0)
+    assert _judged(holds, 30.0, SHED_LANDING_SECONDS) == pytest.approx(30.0 - 5.4)
+    assert _judged(holds, 21.6, SHED_LANDING_SECONDS + 4) == pytest.approx(21.6 - 5.4)
+    assert holds.entities() == [B]
 
 
 def test_a_forgotten_hold_leaves_the_level_where_it_is() -> None:
@@ -646,9 +635,9 @@ def test_one_shed_in_flight_is_judged_as_it_always_was() -> None:
     With one appliance the rule is the one of v2.4.0, to the reading.
 
     The same drop is held at every look and the hold ends on the same
-    reading, whatever the meter does, also when the shed is taken back,
-    reported landed or sent again, and when it is noted on an estimate
-    that is not the meter's last reading.
+    reading, whatever the meter does, also when the shed is taken back or
+    sent again, and when it is noted on an estimate that is not the
+    meter's last reading.
     """
     rng = random.Random(20261224)  # noqa: S311
     for _ in range(3000):
@@ -664,9 +653,6 @@ def test_one_shed_in_flight_is_judged_as_it_always_was() -> None:
                 noted = max(reading + rng.choice(_ESTIMATE_OFF), 0)
                 holds.add(A, watts, noted, now)
                 before.add(A, watts, noted, now)
-            elif action < 0.25:
-                holds.landed(A)
-                before.drop(A)
             elif action < 0.3:
                 holds.forget(A)
                 before.drop(A)
@@ -680,7 +666,7 @@ def test_one_shed_in_flight_is_judged_as_it_always_was() -> None:
 
 def test_the_holds_never_take_less_off_a_reading_than_one_by_one() -> None:
     """
-    Whatever the order of sheds, readings and reports.
+    Whatever the order of sheds and readings.
 
     Judged together the holds may stand longer than each did by itself,
     never shorter: no reading is judged higher than v2.4.0 judged it, so
@@ -713,9 +699,6 @@ def test_the_holds_never_take_less_off_a_reading_than_one_by_one() -> None:
                 if watts > SHED_HOLD_FLOOR:
                     since[name] = now
             elif action < 0.4:
-                holds.landed(name)
-                before.drop(name)
-            elif action < 0.45:
                 holds.forget(name)
                 before.drop(name)
             else:

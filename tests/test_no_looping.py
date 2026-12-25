@@ -9,11 +9,16 @@ in a test than on the hardware.
 
 from __future__ import annotations
 
+import time
+
+import pytest
+
 from custom_components.power_load_balancer.const import SHED_LANDING_SECONDS
 from tests.conftest import (
     ARM_LEVEL,
     DOWNSTAIRS,
     DOWNSTAIRS_POWER,
+    MAIN_SENSOR,
     TANK_VA,
     UPSTAIRS,
     UPSTAIRS_POWER,
@@ -238,29 +243,95 @@ async def test_a_reading_before_a_shed_lands_does_not_shed_a_second(
 
     The next meter reading used to replace the lowered estimate outright, so
     a reading taken before the tank reacted shed the next rung too (plb-20).
-    Once the tank's own sensor has shown the drop, a later reading is taken
-    at its word.
+    One that still stands there when the tank's time is up is taken at its
+    word. Less the tank, 8200 is under the level the sustained rule arms
+    at: over it, that rule would shed the second tank by itself.
     """
     register_shed_platform(UPSTAIRS, DOWNSTAIRS)
     await setup_balancer()
     await _tank_drawing(hass, UPSTAIRS, UPSTAIRS_POWER)
     await _tank_drawing(hass, DOWNSTAIRS, DOWNSTAIRS_POWER)
 
-    await feed(hass, 9000)
+    await feed(hass, 8200)
     assert ("generic_water_heater", "shed") in world.of(UPSTAIRS)
     await clock.advance(3)
-    await feed(hass, 9010)
+    await feed(hass, 8210)
     assert ("generic_water_heater", "shed") not in world.of(DOWNSTAIRS), (
         "a reading taken before the first shed landed shed a second tank"
     )
 
+    await clock.advance(SHED_LANDING_SECONDS - 3)
+    await feed(hass, 8200)
+    assert ("generic_water_heater", "shed") in world.of(DOWNSTAIRS), (
+        "the first shed's drop was still taken off a reading past its time"
+    )
+
+
+async def test_a_sensor_that_falls_with_the_command_ends_no_hold(
+    hass, world, clock, setup_balancer, register_shed_platform
+):
+    """
+    An appliance's own sensor reading nothing is not the meter showing it.
+
+    An air conditioner told to stop reads 0 W within a second and runs on
+    for up to 25 s. The meter reading after that fall used to be taken at
+    its word, with the appliance still in it, and the next rung was judged
+    on it. Seen twice in production. The meter's own fall ends the hold.
+    """
+    register_shed_platform(UPSTAIRS, DOWNSTAIRS)
+    entry = await setup_balancer()
+    await _tank_drawing(hass, UPSTAIRS, UPSTAIRS_POWER)
+    await _tank_drawing(hass, DOWNSTAIRS, DOWNSTAIRS_POWER)
+
+    await feed(hass, 8200)
+    assert ("generic_water_heater", "shed") in world.of(UPSTAIRS)
     hass.states.async_set(UPSTAIRS_POWER, "0", {"unit_of_measurement": "W"})
     await hass.async_block_till_done()
-    await clock.advance(3)
-    await feed(hass, 9000)
-    assert ("generic_water_heater", "shed") in world.of(DOWNSTAIRS), (
-        "the first shed's drop was still taken off a reading that includes it"
+    for reading in (8100, 8200, 8100):
+        await clock.advance(5)
+        await feed(hass, reading)
+        assert ("generic_water_heater", "shed") not in world.of(DOWNSTAIRS), (
+            "the sensor's fall was taken for the meter's"
+        )
+    assert _in_flight(hass, entry)
+
+    await clock.advance(4)
+    await feed(hass, 8100 - TANK_VA)
+    assert not _in_flight(hass, entry)
+    assert ("generic_water_heater", "shed") not in world.of(DOWNSTAIRS)
+
+
+async def test_a_shed_whose_sensor_never_rose_is_still_held(
+    hass, world, clock, setup_balancer, register_shed_platform
+):
+    """
+    A tank shed moments after it came on is in the meter, not in its sensor.
+
+    The meter shows the tank's draw before the tank's own sensor has
+    reported it, so the shed is sized on the nameplate and the sensor
+    reads nothing throughout. That nothing used to end the hold at the
+    next reading. In production 8 sheds in 39 were sent like this, and the
+    meter fell by the tank's draw 5 to 10 s later every time.
+    """
+    register_shed_platform(UPSTAIRS, DOWNSTAIRS)
+    entry = await setup_balancer(power_sensors=ladder(upstairs_nameplate=TANK_VA))
+    hass.states.async_set(UPSTAIRS_POWER, "0", {"unit_of_measurement": "W"})
+    hass.states.async_set(UPSTAIRS, "electric", {"operation_list": ["electric", "off"]})
+    await _tank_drawing(hass, DOWNSTAIRS, DOWNSTAIRS_POWER)
+
+    await feed(hass, 8200)
+    assert ("generic_water_heater", "shed") in world.of(UPSTAIRS)
+    await clock.advance(5)
+    await feed(hass, 8100)
+    assert ("generic_water_heater", "shed") not in world.of(DOWNSTAIRS), (
+        "a sensor that never rose was taken for a shed landed"
     )
+    assert _in_flight(hass, entry)
+
+    await clock.advance(5)
+    await feed(hass, 8100 - TANK_VA)
+    assert not _in_flight(hass, entry)
+    assert ("generic_water_heater", "shed") not in world.of(DOWNSTAIRS)
 
 
 PANEL = "light.radiant_panel"
@@ -344,55 +415,28 @@ async def test_two_sheds_landing_one_after_the_other_end_the_holds(
     assert world.of(PANEL) == []
 
 
-async def test_a_tank_seen_off_does_not_end_the_other_tanks_hold(
+async def test_a_load_arriving_as_two_tanks_go_waits_for_the_holds(
     hass, world, clock, setup_balancer, register_shed_platform
 ):
     """
-    A hold ended on its own sensor's word takes its drop with it.
-
-    The upstairs tank's sensor shows it off, so the next reading ends its
-    hold, and the level the meter's fall is counted from goes down by
-    that tank's draw. Left where it was, the upstairs tank's fall would
-    stand for the downstairs tank landing: that hold would end with the
-    tank still drawing, and the panel would go.
-    """
-    entry = await _three_drawing(hass, world, setup_balancer, register_shed_platform)
-    await feed(hass, 11000)
-    hass.states.async_set(UPSTAIRS_POWER, "0", {"unit_of_measurement": "W"})
-    await hass.async_block_till_done()
-    await clock.advance(3)
-    await feed(hass, 11000 - TANK_VA)
-    assert world.of(PANEL) == [], (
-        "the upstairs tank's fall was counted as the downstairs tank landing"
-    )
-    assert _in_flight(hass, entry)
-
-    hass.states.async_set(DOWNSTAIRS_POWER, "0", {"unit_of_measurement": "W"})
-    await hass.async_block_till_done()
-    await clock.advance(3)
-    await feed(hass, 11000 - 2 * TANK_VA)
-    assert not _in_flight(hass, entry)
-    assert world.of(PANEL) == []
-
-
-async def test_a_tank_seen_off_ends_its_hold_though_the_meter_did_not_fall(
-    hass, world, clock, setup_balancer, register_shed_platform
-):
-    """
-    A load that arrives as a tank goes is not hidden behind that tank's hold.
+    The cost of not taking a sensor's word: a load hidden behind a landing.
 
     Both tanks are shed and both sensors show them off, but the meter has
-    not fallen: something else came on. The holds end at the next reading
-    on the sensors' word, and that reading sheds the panel.
+    not fallen: something else came on. The meter alone cannot tell that
+    from two tanks still running, so the panel goes only when their time
+    is up.
     """
     await _three_drawing(hass, world, setup_balancer, register_shed_platform)
-    await feed(hass, 11000)
+    await feed(hass, 10200)
+    assert ("generic_water_heater", "shed") in world.of(DOWNSTAIRS)
     hass.states.async_set(UPSTAIRS_POWER, "0", {"unit_of_measurement": "W"})
     hass.states.async_set(DOWNSTAIRS_POWER, "0", {"unit_of_measurement": "W"})
     await hass.async_block_till_done()
+    await clock.advance(SHED_LANDING_SECONDS - 1)
+    await feed(hass, 10210)
     assert world.of(PANEL) == []
-    await clock.advance(3)
-    await feed(hass, 11010)
+    await clock.advance(1)
+    await feed(hass, 10200)
     assert ("light", "turn_off") in world.of(PANEL)
 
 
@@ -400,7 +444,7 @@ async def test_two_sheds_that_never_land_are_given_up_together(
     hass, world, clock, setup_balancer, register_shed_platform
 ):
     """
-    Neither the meter nor a sensor shows them: the time bound ends both.
+    The meter never shows them: the time bound ends both.
 
     10200 sheds both tanks and is judged as 6100. One second short of
     SHED_LANDING_SECONDS that still holds; one second past it the reading
@@ -588,63 +632,6 @@ async def _controller(hass, setup_balancer, register_shed_platform):
     return balancer_of(hass, entry)._appliance_controller
 
 
-async def test_a_drop_seen_only_at_a_reading_is_held_for_one_more(
-    hass, setup_balancer, register_shed_platform
-):
-    """
-    A sensor that shows the drop as the reading arrives proves nothing of it.
-
-    The reading may have been taken before the tank went, so the hold
-    stands through it and ends at the next one.
-    """
-    controller = await _controller(hass, setup_balancer, register_shed_platform)
-    controller.note_shed_in_flight(UPSTAIRS, TANK_VA, 9000)
-    controller.note_meter_reading(9000, lambda _entity: 0.0)
-    assert controller.shed_in_flight()
-    controller.note_meter_reading(9000, lambda _entity: 0.0)
-    assert not controller.shed_in_flight()
-
-
-async def test_what_stays_held_is_judged_on_the_reading_after_a_reported_landing(
-    hass, setup_balancer, register_shed_platform
-):
-    """
-    A tank seen off leaves the other hold to the reading that follows.
-
-    460 and a tank are held from 9000. At 7100 the two are not yet
-    covered. The small one's sensor then shows it off, and the next
-    reading is 7800: a load arrived. Taken out first and the tank judged
-    on the 7100, its hold ended and the 7800 was judged with nothing
-    held; judged on the 7800 the tank is still due.
-    """
-    controller = await _controller(hass, setup_balancer, register_shed_platform)
-    draws = {UPSTAIRS: 460.0, DOWNSTAIRS: float(TANK_VA)}
-    controller.note_shed_in_flight(UPSTAIRS, 460, 9000)
-    controller.note_shed_in_flight(DOWNSTAIRS, TANK_VA, 9000)
-    controller.note_meter_reading(7100, lambda entity: draws[entity])
-    draws[UPSTAIRS] = 0.0
-    assert controller.shed_pending_power(lambda entity: draws[entity]) > 0
-    controller.note_meter_reading(7800, lambda entity: draws[entity])
-    assert controller.shed_pending_power(lambda entity: draws[entity]) == TANK_VA
-
-
-async def test_a_tank_shed_again_needs_evidence_of_its_own(
-    hass, setup_balancer, register_shed_platform
-):
-    """
-    What its sensor showed for the first shed says nothing of the second.
-
-    The tank was seen off, came on and was shed again before a reading. It
-    is drawing, so the reading that follows leaves its hold in place.
-    """
-    controller = await _controller(hass, setup_balancer, register_shed_platform)
-    controller.note_shed_in_flight(UPSTAIRS, TANK_VA, 9000)
-    assert controller.shed_pending_power(lambda _entity: 0.0) == TANK_VA
-    controller.note_shed_in_flight(UPSTAIRS, TANK_VA, 9000)
-    controller.note_meter_reading(9000, lambda _entity: float(TANK_VA))
-    assert controller.shed_in_flight()
-
-
 async def test_a_shed_that_did_not_happen_holds_nothing_off_the_meter(
     hass, setup_balancer, register_shed_platform
 ):
@@ -653,6 +640,199 @@ async def test_a_shed_that_did_not_happen_holds_nothing_off_the_meter(
     controller.note_shed_in_flight(UPSTAIRS, TANK_VA, 9000)
     controller.note_shed_in_flight(DOWNSTAIRS, TANK_VA, 9000)
     controller.note_shed_in_flight(UPSTAIRS, 0, 9000)
-    assert controller.shed_pending_power(lambda _entity: float(TANK_VA)) == TANK_VA
+    assert controller.shed_pending_power() == TANK_VA
     controller.note_shed_in_flight(DOWNSTAIRS, 0, 9000)
     assert not controller.shed_in_flight()
+
+
+@pytest.mark.parametrize(
+    ("before", "looks"),
+    [
+        ((), range(1, 38, 3)),
+        ((), range(5, 36, 5)),
+        ((7000, 6000, 7000), range(1, 38, 3)),
+    ],
+    ids=["disarmed-under-the-hold", "disarmed-as-it-ends", "after-a-dip-it-did-read"],
+)
+async def test_a_shed_that_was_not_enough_is_followed_once_its_hold_ends(  # noqa: PLR0913, PLR0917
+    hass, world, clock, setup_balancer, register_shed_platform, before, looks
+):
+    """
+    A shed held off the reading is not the load having gone.
+
+    8500 takes the upstairs tank, and something else comes on as it
+    leaves: the meter goes on reading 7700, under the budget and over the
+    6240 the sustained rule arms at. Less the tank 5650 is judged for as
+    long as the tank is held. That dip disarmed the rule and forgot the
+    shed, so the next rung waited a full minute more. It waits the 15 s
+    that follow any shed, from the first look after the hold.
+    """
+    register_shed_platform(UPSTAIRS, DOWNSTAIRS)
+    await setup_balancer()
+    await _tank_drawing(hass, UPSTAIRS, UPSTAIRS_POWER)
+    await _tank_drawing(hass, DOWNSTAIRS, DOWNSTAIRS_POWER)
+    for reading in before:
+        await feed(hass, reading)
+        await clock.advance(5)
+    await feed(hass, 8500)
+    assert ("generic_water_heater", "shed") in world.of(UPSTAIRS)
+
+    await clock.advance(looks.start)
+    for second in looks:
+        assert ("generic_water_heater", "shed") not in world.of(DOWNSTAIRS), second
+        await feed(hass, 7700 + second % 2)
+        await clock.advance(looks.step)
+    assert ("generic_water_heater", "shed") in world.of(DOWNSTAIRS)
+
+
+@pytest.mark.parametrize(
+    "held", [7700, 5650], ids=["read-after-the-disarm", "read-throughout"]
+)
+async def test_a_load_that_did_go_starts_the_dwell_over(  # noqa: PLR0913, PLR0917
+    hass, world, clock, setup_balancer, register_shed_platform, held
+):
+    """
+    A dip the meter reads forgets the shed, as it ends or later.
+
+    8500 takes the upstairs tank and the meter shows it gone (5650), all
+    through the dip or only when that has already disarmed the rule. 7000
+    a moment later is a new load, and it is given the whole 60 s.
+    """
+    register_shed_platform(UPSTAIRS, DOWNSTAIRS)
+    await setup_balancer()
+    await _tank_drawing(hass, UPSTAIRS, UPSTAIRS_POWER)
+    await _tank_drawing(hass, DOWNSTAIRS, DOWNSTAIRS_POWER)
+    await feed(hass, 8500)
+    assert ("generic_water_heater", "shed") in world.of(UPSTAIRS)
+    await clock.advance(1)
+    for second in range(1, 17, 3):
+        await feed(hass, held + second % 2)
+        await clock.advance(3)
+    await feed(hass, 5650)
+
+    await clock.advance(1)
+    await hold(hass, 7000, 50, clock)
+    assert ("generic_water_heater", "shed") not in world.of(DOWNSTAIRS)
+    await clock.advance(10)
+    await feed(hass, 7002)
+    assert ("generic_water_heater", "shed") in world.of(DOWNSTAIRS)
+
+
+async def _steady_after_a_shed(hass, world, setup_balancer, register_shed_platform):
+    """
+    Shed the upstairs tank at 8100, where the meter then stays.
+
+    Sustained shedding is off, so that rule sheds nothing meanwhile.
+    """
+    register_shed_platform(UPSTAIRS, DOWNSTAIRS)
+    entry = await setup_balancer(sustained_shedding_enabled=False)
+    await _tank_drawing(hass, UPSTAIRS, UPSTAIRS_POWER)
+    await _tank_drawing(hass, DOWNSTAIRS, DOWNSTAIRS_POWER)
+    await feed(hass, 8100)
+    assert ("generic_water_heater", "shed") in world.of(UPSTAIRS)
+    assert ("generic_water_heater", "shed") not in world.of(DOWNSTAIRS)
+    return entry
+
+
+@pytest.mark.usefixtures("live_timers")
+async def test_a_steady_reading_is_judged_again_when_a_hold_runs_out(
+    hass, world, clock, setup_balancer, register_shed_platform
+):
+    """
+    A meter that goes on reading the same brings no event of its own.
+
+    The tank never shows: something else came on as it left. Its hold ran
+    out after 20 s with nobody looking, and the house stood at 8100 of
+    8000 until the reading next moved. In production one reading in four
+    near the budget stands for longer than those 20 s.
+    """
+    await _steady_after_a_shed(hass, world, setup_balancer, register_shed_platform)
+    await clock.advance(SHED_LANDING_SECONDS - 1)
+    assert ("generic_water_heater", "shed") not in world.of(DOWNSTAIRS)
+    await clock.advance(2)
+    assert ("generic_water_heater", "shed") in world.of(DOWNSTAIRS)
+
+
+@pytest.mark.usefixtures("live_timers")
+async def test_a_reading_from_before_the_shed_is_not_judged_again(
+    hass, world, clock, setup_balancer, register_shed_platform
+):
+    """
+    Nothing is shed for a house nobody has seen since the last shed.
+
+    A meter slower than the 20 s, or one that reports only what changes,
+    still shows 8100 from before the tank went. Its next reading decides.
+    """
+    await _steady_after_a_shed(hass, world, setup_balancer, register_shed_platform)
+    meter = hass.states.get(MAIN_SENSOR)
+    hass.states.async_set(
+        MAIN_SENSOR,
+        meter.state,
+        meter.attributes,
+        timestamp=time.time() - SHED_LANDING_SECONDS - 1,
+    )
+    await clock.advance(SHED_LANDING_SECONDS + 1)
+    assert ("generic_water_heater", "shed") not in world.of(DOWNSTAIRS)
+
+    await feed(hass, 8110)
+    assert ("generic_water_heater", "shed") in world.of(DOWNSTAIRS)
+
+
+@pytest.mark.usefixtures("live_timers")
+async def test_the_look_comes_though_the_hold_is_gone_already(
+    hass, world, clock, setup_balancer, register_shed_platform
+):
+    """
+    Asking for the judged load lets a hold past its time go, and sheds nothing.
+
+    A sensor or a restore's timer that asks in the second before the look
+    must not leave the house at 8100 of 8000.
+    """
+    entry = await _steady_after_a_shed(
+        hass, world, setup_balancer, register_shed_platform
+    )
+    await clock.advance(SHED_LANDING_SECONDS)
+    assert balancer_of(hass, entry).get_total_house_power() == 8100
+    assert ("generic_water_heater", "shed") not in world.of(DOWNSTAIRS)
+    await clock.advance(1)
+    assert ("generic_water_heater", "shed") in world.of(DOWNSTAIRS)
+
+
+@pytest.mark.usefixtures("live_timers")
+async def test_the_look_waits_for_the_last_shed(
+    hass, world, clock, setup_balancer, register_shed_platform
+):
+    """
+    Two sheds ten seconds apart are looked at when the second has had its time.
+
+    The upstairs tank (1000 W here) goes at 8100, the downstairs one at
+    9100, where the meter stays. When the first runs out 7050 is judged
+    and nothing is due. When the second does it is 9100, and the panel
+    goes.
+    """
+    register_shed_platform(UPSTAIRS, DOWNSTAIRS)
+    world.register(hass, "light", "turn_off")
+    hass.states.async_set(PANEL, "on", {})
+    hass.states.async_set(PANEL_POWER, str(TANK_VA), {"unit_of_measurement": "W"})
+    panel = {
+        "appliance": PANEL,
+        "entity_id": PANEL_POWER,
+        "name": "Radiant Panel",
+        "importance": 3,
+    }
+    await setup_balancer(
+        power_sensors=[*ladder(), panel], sustained_shedding_enabled=False
+    )
+    await _tank_drawing(hass, UPSTAIRS, UPSTAIRS_POWER)
+    hass.states.async_set(UPSTAIRS_POWER, "1000", {"unit_of_measurement": "W"})
+    await _tank_drawing(hass, DOWNSTAIRS, DOWNSTAIRS_POWER)
+    await feed(hass, 8100)
+    assert ("generic_water_heater", "shed") in world.of(UPSTAIRS)
+    await clock.advance(10)
+    await feed(hass, 9100)
+    assert ("generic_water_heater", "shed") in world.of(DOWNSTAIRS)
+
+    await clock.advance(SHED_LANDING_SECONDS - 9)
+    assert world.of(PANEL) == []
+    await clock.advance(10)
+    assert ("light", "turn_off") in world.of(PANEL)
