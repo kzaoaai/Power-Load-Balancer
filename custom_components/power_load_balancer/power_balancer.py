@@ -114,6 +114,8 @@ from .const import (
     SUSTAINED_ESCALATION_DWELL_SECONDS,
     SUSTAINED_ESCALATION_WINDOW_SECONDS,
     UNAVAILABLE_DEBOUNCE_SECONDS,
+    UNSHED_EPISODE_END_SECONDS,
+    UNSHED_NOTICE_SECONDS,
     appliance_control_issue_id,
     draw_store_key,
     shed_store_key,
@@ -176,6 +178,9 @@ class PowerLoadBalancer:
     _below_arm_since: float | None
     _dip_read: bool
     _landing_check_unsub: Callable[[], None] | None
+    _unshed_notice_unsub: Callable[[], None] | None
+    _unshed_reported: bool
+    _not_over_since: float | None
     _unavailable_entities: dict[str, dict[str, Any]]
     _not_registered_entities: set[str]
     _availability_events: list[dict[str, Any]]
@@ -261,6 +266,9 @@ class PowerLoadBalancer:
         self._below_arm_since = None
         self._dip_read = False
         self._landing_check_unsub = None
+        self._unshed_notice_unsub = None
+        self._unshed_reported = False
+        self._not_over_since = None
         self._unverified_sheds: set[str] = set()
         self._estimate_cuts: dict[str, float] = {}
         self._seen_valid: set[str] = set()
@@ -1514,6 +1522,7 @@ class PowerLoadBalancer:
                 "_battery_unsub",
                 "_battery_check_unsub",
                 "_landing_check_unsub",
+                "_unshed_notice_unsub",
             ):
                 unsub = getattr(self, listener)
                 if unsub:
@@ -1573,6 +1582,9 @@ class PowerLoadBalancer:
         """Set the enabled state of the balancer."""
         self._enabled = enabled
         self._reset_sustained_tracking()
+        self._cancel_unshed_notice()
+        self._unshed_reported = False
+        self._not_over_since = None
         self._unverified_sheds.clear()
         self._evaluate_battery()
         self._refresh_pending_sensor()
@@ -1613,6 +1625,75 @@ class PowerLoadBalancer:
         """Re-run the balance check when the sustained dwell may have elapsed."""
         self._sustained_check_unsub = None
         self.async_check_and_balance()
+
+    def _cancel_unshed_notice(self) -> None:
+        """Stop waiting to report an overload with nothing left to shed."""
+        if self._unshed_notice_unsub is not None:
+            self._unshed_notice_unsub()
+            self._unshed_notice_unsub = None
+
+    def _pause_unshed_tracking(self) -> None:
+        """Note that the load is not known to be over the budget from here on."""
+        self._cancel_unshed_notice()
+        if self._not_over_since is None:
+            self._not_over_since = monotonic()
+
+    def _unshed_episode_open(self) -> bool:
+        """
+        Return True while an overload already reported is not over yet.
+
+        It is over once no pass has found the load over the budget for
+        UNSHED_EPISODE_END_SECONDS. A meter that went dark brings no pass
+        and counts the same: an overload after a long outage is a new one.
+        """
+        return self._unshed_reported and (
+            self._not_over_since is None
+            or monotonic() - self._not_over_since < UNSHED_EPISODE_END_SECONDS
+        )
+
+    def _track_unshed_overload(self, *, over_budget: bool, shed: bool) -> None:
+        """
+        Follow an overload the balancer has nothing left to shed for.
+
+        Before v2.6.0 only the milder sustained rule said it: past the full
+        budget there was a log line and no notice, so nobody was told to
+        switch something off by hand. It is said after
+        UNSHED_NOTICE_SECONDS in which every pass was over the budget and
+        found nothing to shed, by a timer: a meter that goes on reading
+        the same brings no pass. A shed starts the wait again, the
+        episode does not end with it.
+        """
+        if not over_budget:
+            self._pause_unshed_tracking()
+            return
+        self._unshed_reported = self._unshed_episode_open()
+        self._not_over_since = None
+        if shed or self._unshed_reported:
+            self._cancel_unshed_notice()
+        elif self._unshed_notice_unsub is None:
+            self._unshed_notice_unsub = async_call_later(
+                self.hass, UNSHED_NOTICE_SECONDS, self._handle_unshed_notice_timer
+            )
+
+    @callback
+    def _handle_unshed_notice_timer(self, _now: Any) -> None:
+        """Report the overload: no pass since the first has said otherwise."""
+        self._unshed_notice_unsub = None
+        self._unshed_reported = True
+        message = (
+            f"Unable to shed: {self._load_text(self.get_total_house_power())} is "
+            f"over the budget of {self._limit_text(against_full=True)} and has "
+            f"been for {UNSHED_NOTICE_SECONDS} s, with no appliance left to shed"
+        )
+        if self._on_input and self._input_lost:
+            # The whole house against the supply's budget: right for shedding,
+            # which must be on the safe side, and not proof of an overload.
+            message += (
+                " (judged on the whole house: the supply input cannot be read, "
+                "so the supply itself may be within its limit)"
+            )
+        _LOGGER.warning(message)
+        self._event_dispatcher.add_log_entry(message, category=NOTIFY_PROBLEM)
 
     def _schedule_landing_check(self) -> None:
         """
@@ -2550,6 +2631,7 @@ class PowerLoadBalancer:
         if not self._meter_stale:
             self._meter_stale = True
             self._reset_sustained_tracking()
+            self._pause_unshed_tracking()
             self._refresh_pending_sensor()
         if (
             self._meter_seen
@@ -2592,6 +2674,8 @@ class PowerLoadBalancer:
             self.get_total_house_power(against_full=True) > self._power_budget
         )
         sustained_shed_due = self._update_sustained_state(current_total_power)
+        if not is_over_budget:
+            self._track_unshed_overload(over_budget=False, shed=False)
 
         _LOGGER.debug(
             "Checking balance: Current total power = %s W, Budget = %s W, "
@@ -2619,6 +2703,7 @@ class PowerLoadBalancer:
             )
             if shed_initiated and self._sustained_since is not None:
                 self._record_sustained_shed(monotonic())
+            self._track_unshed_overload(over_budget=True, shed=shed_initiated)
         elif sustained_shed_due:
             now = monotonic()
             sustained_seconds = (
@@ -2657,7 +2742,13 @@ class PowerLoadBalancer:
                         f"above the effective budget of "
                         f"{self._limit_text(against_full=False)} with no appliance "
                         f"available",
-                        category=NOTIFY_PROBLEM,
+                        # The same overload, already announced as the worse
+                        # case it was: past the full budget.
+                        category=(
+                            RECORD_ONLY
+                            if self._unshed_episode_open()
+                            else NOTIFY_PROBLEM
+                        ),
                     )
                     self._reported_sustained_failure = True
                 self._sustained_since = now
@@ -3221,6 +3312,7 @@ class PowerLoadBalancer:
             "monitored_sensor_count": len(self._monitored_sensors),
             "monitored_sensors": self._monitored_sensors,
             "is_over_budget": self._was_over_budget,
+            "overload_with_nothing_to_shed_reported": self._unshed_episode_open(),
             "battery_protection": self._battery_snapshot(now),
             "sustained_shedding": {
                 "enabled": self._sustained_enabled,

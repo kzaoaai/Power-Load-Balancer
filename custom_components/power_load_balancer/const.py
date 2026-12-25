@@ -146,6 +146,15 @@ SHED_RETRY_SECONDS = 30
 # a real overload from the next rung.
 SHED_LANDING_SECONDS = 20
 
+# Over the full budget with nothing left to shed: said once it has lasted
+# UNSHED_NOTICE_SECONDS (a motor starting is over before anybody could act on a
+# notice), and not again until no reading has been over the budget for
+# UNSHED_EPISODE_END_SECONDS: a load that swings across it is one overload, not
+# one per swing. The first is longer than SHED_LANDING_SECONDS, so the last
+# shed has landed by then.
+UNSHED_NOTICE_SECONDS = 30
+UNSHED_EPISODE_END_SECONDS = 300
+
 # A drop this small, in engine units, is rounding and not a load: the room
 # left on a reading less what is already held can come out as 1e-16 instead
 # of 0. Held, it kept the count of an earlier shed alive under the next
