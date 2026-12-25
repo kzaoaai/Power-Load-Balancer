@@ -439,6 +439,34 @@ async def test_a_rated_appliance_returns_at_its_rated_current(hass, current_mode
     ), "a draw above the label was cut down to it"
 
 
+@pytest.mark.parametrize(
+    ("load_type", "at_187", "waiting"),
+    [("constant_power", 1800 * 230 / 187, 1800), ("resistive", 600 * 187 / 230, 600)],
+    ids=["an-ac", "a-heater"],
+)
+async def test_a_fixed_draw_sizes_the_restore_of_a_constant_power_load(
+    hass, current_mode, load_type, at_187, waiting
+):
+    """
+    An AC shed at 600 W is restored as its 1800 W, a heater as its 600 W.
+
+    A draw above the fixed one counts for either: neither is cut down to it.
+    """
+    rung = {**ladder(upstairs_nameplate=1800)[0], "load_type": load_type}
+    entry = await current_mode(power_sensors=[rung, *ladder()[1:]])
+    controller = balancer_of(hass, entry)._appliance_controller
+    controller.set_expected_power_restoration(UPSTAIRS, 600)
+    hass.states.async_set(VOLTAGE, "187", {"unit_of_measurement": "V"})
+    await hass.async_block_till_done()
+    assert controller.get_expected_power_restoration(UPSTAIRS) == pytest.approx(at_187)
+    assert controller.get_expected_power_restoration(
+        UPSTAIRS, at_nominal=True
+    ) == pytest.approx(waiting)
+
+    controller.set_expected_power_restoration(UPSTAIRS, 2300)
+    assert controller.get_expected_power_restoration(UPSTAIRS) == pytest.approx(2300)
+
+
 async def test_the_waiting_figure_does_not_follow_the_voltage(
     hass, world, clock, current_mode, register_shed_platform
 ):

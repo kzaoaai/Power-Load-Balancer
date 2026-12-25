@@ -101,7 +101,7 @@
             "power_draw_mode": "How the balancer sizes this appliance when its sensor cannot say, for example while it is off. Learning uses what the sensor measured while the appliance ran; until it has enough readings the draw stays unknown.",
             "importance": "Lower is shed first and restored last; 10 is kept on longest.",
             "rated_current": "The current on the appliance's label. Used as it is at any voltage, and covers a compressor's power factor, which watts miss. A restore reserves at least this much.",
-            "load_type": "How its size turns into amps while it is off. Resistive: a heating element (heater, water heater, kettle), whose current falls when the voltage sags. Constant power: the same watts at any voltage (inverter AC, chargers).",
+            "load_type": "How its size turns into amps while it is off. Resistive: a heating element (heater, water heater, kettle), whose current falls when the voltage sags. Constant power: the same watts at any voltage (inverter AC, chargers). With a fixed draw, such an appliance is switched back on only once that draw fits, even if it drew less when it was shed.",
             "current_sensor": "While the appliance runs, this reading is its draw in amps. Without one: its watts divided by the appliance voltage."
           }
         },
@@ -124,7 +124,7 @@
             "power_draw_mode": "How the balancer sizes this appliance when its sensor cannot say, for example while it is off. Learning uses what the sensor measured while the appliance ran; until it has enough readings the draw stays unknown.",
             "importance": "Lower is shed first and restored last; 10 is kept on longest.",
             "rated_current": "The current on the appliance's label. Used as it is at any voltage, and covers a compressor's power factor, which watts miss. A restore reserves at least this much.",
-            "load_type": "How its size turns into amps while it is off. Resistive: a heating element (heater, water heater, kettle), whose current falls when the voltage sags. Constant power: the same watts at any voltage (inverter AC, chargers).",
+            "load_type": "How its size turns into amps while it is off. Resistive: a heating element (heater, water heater, kettle), whose current falls when the voltage sags. Constant power: the same watts at any voltage (inverter AC, chargers). With a fixed draw, such an appliance is switched back on only once that draw fits, even if it drew less when it was shed.",
             "current_sensor": "While the appliance runs, this reading is its draw in amps. Without one: its watts divided by the appliance voltage."
           }
         }

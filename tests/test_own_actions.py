@@ -15,8 +15,10 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+import pytest
 from homeassistant.exceptions import HomeAssistantError
 
+from custom_components.power_load_balancer.const import LOAD_CONSTANT_POWER
 from tests.conftest import (
     ARM_LEVEL,
     DOWNSTAIRS,
@@ -24,12 +26,15 @@ from tests.conftest import (
     UPSTAIRS,
     UPSTAIRS_POWER,
     balancer_of,
+    feed,
     hold,
     ladder,
 )
 
 if TYPE_CHECKING:
     from homeassistant.core import ServiceCall
+
+PENDING = "sensor.power_load_balancer_pending_actions"
 
 
 async def test_a_shed_that_landed_but_errored_is_still_released(
@@ -94,6 +99,78 @@ async def test_the_balancer_does_not_veto_its_own_restore(
     )
     controller = balancer_of(hass, entry)._appliance_controller
     assert UPSTAIRS not in controller.get_balanced_off_appliances()
+
+
+async def test_an_ac_shed_at_low_speed_waits_for_room_for_its_rating(
+    hass, world, clock, setup_balancer, register_shed_platform
+):
+    """
+    What a compressor drew when it was shed is not what it comes back on.
+
+    Shed while it turned slowly, at 600 W, it was given back into a house
+    with room for those 600 W. The turn-on counted its rated 3000 W, which
+    put the house over its budget, and it was shed again within the second.
+    A compressor climbs to about its rating within minutes of starting, so
+    that is what it waits for. A tank is still given back on what it drew,
+    as the test above says.
+    """
+    register_shed_platform(UPSTAIRS, DOWNSTAIRS)
+    rungs = ladder(upstairs_nameplate=3000)
+    rungs[0]["load_type"] = LOAD_CONSTANT_POWER
+    await setup_balancer(power_sensors=rungs)
+    hass.states.async_set(UPSTAIRS, "electric", {"operation_list": ["electric", "off"]})
+    hass.states.async_set(UPSTAIRS_POWER, "600", {"unit_of_measurement": "W"})
+    await hold(hass, ARM_LEVEL + 60, 75, clock)
+    assert world.services_for(UPSTAIRS) == ["shed"]
+
+    hass.states.async_set(UPSTAIRS_POWER, "0", {"unit_of_measurement": "W"})
+    # 840 W of headroom: room for the 600 W it drew plus the restore margin,
+    # not for its rated 3000 W.
+    await hold(hass, ARM_LEVEL - 840, 400, clock)
+    assert world.services_for(UPSTAIRS) == ["shed"], (
+        f"given back on its low speed: {world.services_for(UPSTAIRS)}"
+    )
+
+    await hold(hass, ARM_LEVEL - 3300, 60, clock)
+    assert world.services_for(UPSTAIRS) == ["shed", "release"]
+
+
+@pytest.mark.parametrize(
+    ("room", "services"),
+    [(840, ["shed"]), (3300, ["shed", "release"])],
+    ids=["room-for-its-low-speed", "room-for-its-rating"],
+)
+@pytest.mark.usefixtures("live_timers")
+async def test_the_cooldown_timer_sizes_an_ac_on_its_rating_too(  # noqa: PLR0913, PLR0917
+    hass, world, clock, setup_balancer, register_shed_platform, room, services
+):
+    """
+    The timer and the pending sensor go by the size a reading is judged on.
+
+    On a meter that goes on reading the same, only the cooldown's own timer
+    brings an appliance back. It must wait for the rated 3000 W as well, and
+    the pending sensor must name that headroom, not what the 600 W need.
+    """
+    register_shed_platform(UPSTAIRS, DOWNSTAIRS)
+    rungs = ladder(upstairs_nameplate=3000)
+    rungs[0]["load_type"] = LOAD_CONSTANT_POWER
+    await setup_balancer(power_sensors=rungs)
+    hass.states.async_set(UPSTAIRS, "electric", {"operation_list": ["electric", "off"]})
+    hass.states.async_set(UPSTAIRS_POWER, "600", {"unit_of_measurement": "W"})
+    await hold(hass, ARM_LEVEL + 60, 75, clock)
+    assert world.services_for(UPSTAIRS) == ["shed"]
+
+    hass.states.async_set(UPSTAIRS_POWER, "0", {"unit_of_measurement": "W"})
+    hass.states.async_set(UPSTAIRS, "off", {"operation_list": ["electric", "off"]})
+    await feed(hass, ARM_LEVEL - room)
+    pending = hass.states.get(PENDING).attributes["pending"]
+    waiting = next(item for item in pending if item["entity_id"] == UPSTAIRS)
+    assert waiting["needs_watts"] == 3000 + round(ARM_LEVEL * 0.02), waiting
+
+    await clock.advance(181)
+    # The timer is a background task, which a plain wait leaves out.
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert world.services_for(UPSTAIRS) == services
 
 
 async def test_a_tank_shed_while_idle_is_restored_on_its_rating(

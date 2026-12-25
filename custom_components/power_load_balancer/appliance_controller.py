@@ -604,12 +604,15 @@ class ApplianceController:
         """
         Return what restoring an appliance is expected to cost, 0 if unknown.
 
-        What it drew when it was shed, at the voltage now. A learned draw
-        counts when it is higher (a tank shed on its lower level steps up
-        later), and so does a rated current (watts miss a compressor's power
-        factor, and an AC shed while only its fan ran restarts its
-        compressor). A fixed draw only stands in when the appliance was not
-        measured running: the balancer keeps no standby reading as a size.
+        What it drew when it was shed, at the voltage now, or the draw it is
+        set up with when that is higher: a learned draw (a tank shed on its
+        lower level steps up later), a rated current (watts miss a
+        compressor's power factor, and an AC shed while only its fan ran
+        restarts its compressor), or the fixed draw of a constant-power load
+        (a compressor shed while it turned slowly climbs back to about its
+        rating, and its turn-on is counted at that draw at once). Any other
+        fixed draw only stands in when the appliance was not measured
+        running: the balancer keeps no standby reading as a size.
         With at_nominal the figure is the one at the nominal voltage, which
         stays put while the appliance waits.
         """
@@ -618,7 +621,11 @@ class ApplianceController:
         if kept > 0 and not at_nominal:
             drew = self.units.reference(kept, self.get_load_type(entity_id))
         reference = self.get_reference_power(entity_id, at_nominal=at_nominal)
-        if drew > 0 and self.get_power_draw_mode(entity_id) == POWER_DRAW_FIXED:
+        if (
+            drew > 0
+            and self.get_power_draw_mode(entity_id) == POWER_DRAW_FIXED
+            and self.get_load_type(entity_id) != LOAD_CONSTANT_POWER
+        ):
             return drew
         return max(drew, reference)
 

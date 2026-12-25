@@ -101,7 +101,7 @@
             "power_draw_mode": "Come il bilanciatore stima questo apparecchio quando il sensore non può dirlo, per esempio mentre è spento. L'apprendimento usa ciò che il sensore ha misurato mentre l'apparecchio funzionava; finché le letture non bastano l'assorbimento resta sconosciuto.",
             "importance": "Il valore più basso viene spento per primo e riacceso per ultimo; 10 resta acceso più a lungo.",
             "rated_current": "La corrente indicata sulla targa dell'apparecchio. Usata così com'è a qualsiasi tensione, e comprende il fattore di potenza di un compressore, che i watt non colgono. Un ripristino riserva almeno questo valore.",
-            "load_type": "Come la sua taglia diventa ampere mentre è spento. Resistivo: un elemento riscaldante (stufa, scaldabagno, bollitore), la cui corrente cala quando la tensione scende. Potenza costante: gli stessi watt a qualsiasi tensione (climatizzatore inverter, caricatori).",
+            "load_type": "Come la sua taglia diventa ampere mentre è spento. Resistivo: un elemento riscaldante (stufa, scaldabagno, bollitore), la cui corrente cala quando la tensione scende. Potenza costante: gli stessi watt a qualsiasi tensione (climatizzatore inverter, caricatori). Con un assorbimento fisso, un tale apparecchio viene riacceso solo quando c'è spazio per quel valore, anche se assorbiva meno quando è stato spento.",
             "current_sensor": "Mentre l'apparecchio funziona, questa lettura è il suo assorbimento in ampere. Senza: i suoi watt divisi per la tensione degli apparecchi."
           }
         },
@@ -124,7 +124,7 @@
             "power_draw_mode": "Come il bilanciatore stima questo apparecchio quando il sensore non può dirlo, per esempio mentre è spento. L'apprendimento usa ciò che il sensore ha misurato mentre l'apparecchio funzionava; finché le letture non bastano l'assorbimento resta sconosciuto.",
             "importance": "Il valore più basso viene spento per primo e riacceso per ultimo; 10 resta acceso più a lungo.",
             "rated_current": "La corrente indicata sulla targa dell'apparecchio. Usata così com'è a qualsiasi tensione, e comprende il fattore di potenza di un compressore, che i watt non colgono. Un ripristino riserva almeno questo valore.",
-            "load_type": "Come la sua taglia diventa ampere mentre è spento. Resistivo: un elemento riscaldante (stufa, scaldabagno, bollitore), la cui corrente cala quando la tensione scende. Potenza costante: gli stessi watt a qualsiasi tensione (climatizzatore inverter, caricatori).",
+            "load_type": "Come la sua taglia diventa ampere mentre è spento. Resistivo: un elemento riscaldante (stufa, scaldabagno, bollitore), la cui corrente cala quando la tensione scende. Potenza costante: gli stessi watt a qualsiasi tensione (climatizzatore inverter, caricatori). Con un assorbimento fisso, un tale apparecchio viene riacceso solo quando c'è spazio per quel valore, anche se assorbiva meno quando è stato spento.",
             "current_sensor": "Mentre l'apparecchio funziona, questa lettura è il suo assorbimento in ampere. Senza: i suoi watt divisi per la tensione degli apparecchi."
           }
         }
