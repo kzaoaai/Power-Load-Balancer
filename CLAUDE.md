@@ -72,23 +72,23 @@ Production installs the fork through the Home Assistant Marketplace
 
 ## Current state and open items
 
-- Latest release: **v2.5.0** (2026-12-24: the supply input meter and the
-  fix for sheds landing together, both below). Installed in production
-  that evening from the update entity (all 38 files sha256-equal to
-  the tag) and live since the owner's restart at 23:16 local. Seen in
-  the first minutes: a clean setup, the start on the budget of the
-  supply last in force (20 A), the raise to the battery's 36 A 300 s
-  after the source named it, and the "Budget per supply" form with its
-  stored budgets and the new section (read through the API, not in a
-  frontend). The input meter is in force there since 2026-12-25 00:07
+- Latest release: **v2.5.1** (2026-12-25): an appliance's own sensor no
+  longer ends a hold on the main meter, what the review of that change
+  found around the holds is fixed with it ("Sheds still landing", below),
+  and a constant-power appliance with a fixed draw is given back only once
+  that draw fits ("Restore size", below). Installed in production the same
+  day at 04:22 local from the update entity (all 38 files sha256-equal to
+  the tag). **It waits for the owner's restart**; until then v2.5.0 is the
+  code that runs.
+  v2.5.0 (2026-12-24: the supply input meter and the fix for sheds landing
+  together, both below) is live since the owner's restart at 23:16 local
+  that evening. Seen in the first minutes: a clean setup, the start on the
+  budget of the supply last in force (20 A), the raise to the battery's
+  36 A 300 s after the source named it, and the "Budget per supply" form
+  with its stored budgets and the new section (read through the API, not
+  in a frontend). The input meter is in force there since 2026-12-25 00:07
   local, for the generator (20 A) with an output limit of 36 A: armed
   while the generator carried the house, no shed judged on it seen yet.
-  **v2.5.1 is written and not released** (`manifest.json` already says
-  so): an appliance's own sensor no longer ends a hold on the main
-  meter, what the review of that change found around the holds is fixed
-  with it ("Sheds still landing", below), and a constant-power appliance
-  with a fixed draw is given back only once that draw fits ("Restore
-  size", below).
   v2.2.2 was never
   released by itself, so the v2.3.0 notes cover both. Release
   notes on GitHub carry the per-version history; what follows is the shape
