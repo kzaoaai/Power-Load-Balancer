@@ -265,6 +265,9 @@ class PowerLoadBalancer:
         self._estimate_cuts: dict[str, float] = {}
         self._seen_valid: set[str] = set()
         self._shed_failures: dict[str, tuple[int, float]] = {}
+        # A shed whose turn-off failed and that may still land: when it failed,
+        # why it was sent, and what the appliance drew (`_take_late_shed`).
+        self._late_sheds: dict[str, tuple[float, str, float]] = {}
         self._last_tick_sweep: float | None = None
         self._meter_stale = False
         self._meter_stale_announced = False
@@ -1892,6 +1895,8 @@ class PowerLoadBalancer:
             await self._handle_appliance_turn_on(entity_id, veto=not reappeared)
         elif not is_now_active and was_active:
             self._handle_appliance_turn_off(entity_id)
+        if not is_now_active:
+            self._take_late_shed(entity_id, new_state)
 
         self._request_pass()
 
@@ -1934,8 +1939,8 @@ class PowerLoadBalancer:
 
         if refused:
             what = "restore undone" if own_restore else "turn-on vetoed"
-            await self._appliance_controller.turn_off_appliance(
-                entity_id, reason=f"{what}: {self._battery_wait_text()}"
+            await self._refuse_turn_on(
+                entity_id, f"{what}: {self._battery_wait_text()}"
             )
             return
 
@@ -1958,15 +1963,13 @@ class PowerLoadBalancer:
                     and self.get_total_house_power() + power_to_add
                     > self.effective_budget
                 ):
-                    await self._appliance_controller.turn_off_appliance(
+                    await self._refuse_turn_on(
                         entity_id,
-                        reason=(
-                            "turn-on vetoed: load "
-                            f"{self._load_text(self.get_total_house_power())} plus "
-                            f"{self._units.fmt(power_to_add)} would exceed the "
-                            f"effective budget of "
-                            f"{self._limit_text(against_full=False)}"
-                        ),
+                        "turn-on vetoed: load "
+                        f"{self._load_text(self.get_total_house_power())} plus "
+                        f"{self._units.fmt(power_to_add)} would exceed the "
+                        f"effective budget of "
+                        f"{self._limit_text(against_full=False)}",
                     )
                     return
 
@@ -1985,6 +1988,15 @@ class PowerLoadBalancer:
                 )
                 self._request_pass()
                 break
+
+    async def _refuse_turn_on(self, entity_id: str, reason: str) -> None:
+        """Turn an appliance back off; a call that fails may still land."""
+        try:
+            await self._appliance_controller.turn_off_appliance(entity_id, reason)
+        except Exception:
+            # Only just switched on: what it draws is not known yet.
+            self._late_sheds[entity_id] = (monotonic(), reason, 0.0)
+            raise
 
     def _handle_appliance_turn_off(self, entity_id: str) -> None:
         """Handle an appliance being turned off."""
@@ -3501,13 +3513,61 @@ class PowerLoadBalancer:
             else:
                 self._appliance_controller.undo_shed_mark(entity_id)
                 self._appliance_controller.remove_from_balanced_off(entity_id)
+                self._late_sheds[entity_id] = (monotonic(), reason, drew)
                 raise
 
+        self._schedule_restore(entity_id, drew)
+
+    def _schedule_restore(self, entity_id: str, drew: float) -> None:
+        """Start the cooldown after which a shed appliance may come back."""
         self._appliance_controller.schedule_auto_turn_on(
             entity_id,
             drew,
             self._restore_load,
             self._get_effective_budget,
+        )
+
+    def _take_late_shed(self, entity_id: str, new_state: Any) -> None:
+        """
+        Take back a shed that landed after its turn-off was given up on.
+
+        A slow cloud appliance can take longer to answer than the call waits
+        for. The shed is dropped from the books then, because the appliance
+        still reads on, and when it went off moments later nothing would ever
+        have switched it back on. Within SHED_VERIFY_GRACE_SECONDS of the
+        failure its going off is taken as that shed landing, unless a person
+        or an automation did it from Home Assistant. (An automation that ran
+        on a time or by hand starts no chain of contexts and cannot be told
+        from the appliance's own report.) With the balancer switched off
+        meanwhile it is booked all the same: that is what gives it back when
+        the balancer is switched on again.
+        """
+        late = self._late_sheds.pop(entity_id, None)
+        if late is None:
+            return
+        failed_at, reason, drew = late
+        waited = monotonic() - failed_at
+        if (
+            waited > SHED_VERIFY_GRACE_SECONDS
+            or new_state.context.user_id is not None
+            or new_state.context.parent_id is not None
+            or self._appliance_controller.is_appliance_balanced_off(entity_id)
+        ):
+            return
+        self._shed_failures.pop(entity_id, None)
+        self._battery_failed.pop(entity_id, None)
+        self._appliance_controller.mark_appliance_balanced_off(entity_id, reason)
+        self._schedule_restore(entity_id, drew)
+        _LOGGER.warning(
+            "%s went off %s s after its turn-off was reported as failed; it is "
+            "held as shed and comes back when it fits",
+            entity_id,
+            round(waited),
+        )
+        self._event_dispatcher.add_log_entry(
+            f"{entity_id} did turn off, {round(waited)} s after the call failed; "
+            f"it comes back when it fits. Reason: {reason}",
+            category=NOTIFY_SHED,
         )
 
     def _cut_estimate(self, entity_id: str, expected_drop: float) -> None:

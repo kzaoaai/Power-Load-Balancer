@@ -212,6 +212,17 @@ Production installs the fork through the Home Assistant Marketplace
     for 30 s, doubling to 15 min; a restore that raised (either path)
     waits another cooldown with its size. Only the first failure in a row
     notifies.
+  - A turn-off whose call failed (one 10 s try; three for a veto) while the appliance
+    still read on is dropped from the books, but one that lands anyway is
+    taken back: going off within `SHED_VERIFY_GRACE_SECONDS` (45 s) of the
+    failure, by no person or automation in Home Assistant, it is booked as
+    that shed and restored like any other, with the balancer switched off
+    too (`_take_late_shed`, v2.5.2; budget, sustained and battery
+    sheds and vetoes alike). Without it a cloud entity slower than the call
+    would go off and stay off for good; found by reading, not seen on
+    hardware. Later than 45 s, or by its own remote or a time-triggered
+    automation inside them, it cannot be told apart, and the record does
+    not outlive a restart.
   - Nothing is dropped from the books unless it came back: PLB enable off
     is refused (an error in the UI) for an appliance that cannot be given
     back or is held for the battery; disabling the balancer keeps what it
