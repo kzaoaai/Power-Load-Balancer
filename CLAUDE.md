@@ -17,7 +17,12 @@
   delivery channel each (`notify_channels.py`, `event_dispatcher.py`).
 - Repairs that judge a missing appliance against the entity registry
   (`entity_health.py`), also for the voltage sensor, the appliances'
-  current sensors and the budget source entity (v2.2.2).
+  current sensors and the budget source entity (v2.2.2). A notice for an
+  entity that does not exist says what that costs and which page sets it,
+  one text per role (`NOT_REGISTERED_TRANSLATION_KEYS`, v2.5.2; the
+  single text said "nothing is broken" for a main meter that is gone, while
+  no overload was being answered). A new role in `_tracked_entities` needs
+  its key there and its text in both languages.
 - Battery protection (v2.3.0): at or below a cutoff every balanced appliance
   goes off and is held off until a supply carries the house or the battery
   is back above the cutoff by a margin (`battery_guard.py`, the battery

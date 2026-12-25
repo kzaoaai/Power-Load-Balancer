@@ -307,9 +307,33 @@
       "title": "Media player cannot be controlled",
       "description": "The configured media player {entity_id} does not support turning on or off. Power Load Balancer will not be able to control it for balancing. Choose a different media player or remove it from the configuration if it should not be managed."
     },
-    "entity_not_registered": {
-      "title": "Entity configured for balancing does not exist",
-      "description": "Power Load Balancer is configured to use {entity_id}, but no such entity exists in this Home Assistant. Nothing is broken in the house -- the configuration names something that is not here, so balancing simply ignores it. Open the integration's options and either point this row at an entity that exists, or remove the row. This will not clear on its own."
+    "main_meter_not_registered": {
+      "title": "Main meter for balancing does not exist",
+      "description": "Power Load Balancer reads the house from {entity_id}, but no such entity exists in this Home Assistant. **Balancing is stopped**: nothing is shed on an overload and nothing is given back until this is corrected. Open the integration's options, **Main settings**, and choose a meter that exists. This will not clear on its own."
+    },
+    "appliance_not_registered": {
+      "title": "Appliance configured for balancing does not exist",
+      "description": "Power Load Balancer is set up to switch {entity_id}, but no such entity exists in this Home Assistant, so it is skipped when load has to come off. On the integration's page, edit the appliance's row to name an entity that exists, or delete the row. This will not clear on its own."
+    },
+    "appliance_sensor_not_registered": {
+      "title": "Appliance sensor configured for balancing does not exist",
+      "description": "Power Load Balancer reads an appliance's draw from {entity_id}, but no such entity exists in this Home Assistant. The appliance is still shed, sized on what else is known of it: another reading, or its configured or learned draw. On the integration's page, edit the appliance's row and choose a sensor that exists. This will not clear on its own."
+    },
+    "voltage_sensor_not_registered": {
+      "title": "Voltage sensor for balancing does not exist",
+      "description": "Power Load Balancer reads the voltage from {entity_id}, but no such entity exists in this Home Assistant, so currents are worked out at the last voltage read, or at the fallback voltage after a restart. Open the integration's options, **Main settings**, and choose a sensor that exists or clear the field. This will not clear on its own."
+    },
+    "budget_source_not_registered": {
+      "title": "Budget source for balancing does not exist",
+      "description": "Power Load Balancer takes the supply in use from {entity_id}, but no such entity exists in this Home Assistant. **The budget no longer follows the supply** and stays as it was last. Open the integration's options, **Budget per supply**, and choose an entity that exists. This will not clear on its own."
+    },
+    "input_meter_not_registered": {
+      "title": "Supply input meter for balancing does not exist",
+      "description": "Power Load Balancer judges a supply on what is drawn from it, read from {entity_id}, but no such entity exists in this Home Assistant, so the whole house is judged instead and may be shed too early. Open the integration's options, **Budget per supply**, and choose a sensor that exists. This will not clear on its own."
+    },
+    "battery_sensor_not_registered": {
+      "title": "Battery sensor for balancing does not exist",
+      "description": "Power Load Balancer reads the battery level from {entity_id}, but no such entity exists in this Home Assistant. **Battery protection cannot act**: it turns nothing off, and what it already holds comes back only when a supply carries the house again or protection is switched off. Open the integration's options, **Battery protection**, and choose a sensor that exists. This will not clear on its own."
     }
   },
   "selector": {

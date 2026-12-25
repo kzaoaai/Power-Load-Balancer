@@ -11,6 +11,7 @@ how a Repairs list stops being read at all.
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import pytest
 from homeassistant.config_entries import ConfigEntryDisabler
@@ -18,8 +19,10 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import issue_registry as ir
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
+from custom_components.power_load_balancer import power_balancer
 from custom_components.power_load_balancer.const import (
     DOMAIN,
+    NOT_REGISTERED_TRANSLATION_KEYS,
     UNAVAILABLE_DEBOUNCE_SECONDS,
 )
 from custom_components.power_load_balancer.diagnostics import (
@@ -321,6 +324,127 @@ async def test_the_main_sensor_is_judged_the_same_way(
 
     assert _not_registered_issues(hass)
     assert not _unavailable_issues(hass)
+
+
+@pytest.mark.parametrize(
+    ("options", "key"),
+    [
+        ({"main_power_sensor": GHOST}, "main_meter_not_registered"),
+        (
+            {
+                "measure_unit": "current",
+                "power_budget_watt": 34.8,
+                "main_power_sensor": "sensor.main_current",
+                "voltage_sensor": GHOST,
+            },
+            "voltage_sensor_not_registered",
+        ),
+        (
+            {"power_sensors": [{**ladder()[0], "entity_id": GHOST}]},
+            "appliance_sensor_not_registered",
+        ),
+        (
+            {"power_sensors": [{**ladder()[0], "appliance": "switch.never_here"}]},
+            "appliance_not_registered",
+        ),
+        (
+            {"budget_source_entity": GHOST, "budget_source_map": {"Solar": 8000}},
+            "budget_source_not_registered",
+        ),
+        (
+            {
+                "battery_protection": True,
+                "battery_entity": GHOST,
+                "battery_cutoff_percent": 10,
+                "battery_armed": True,
+            },
+            "battery_sensor_not_registered",
+        ),
+        (
+            {
+                "budget_source_entity": "sensor.supply",
+                "budget_source_map": {"Generator": 4400},
+                "input_check": True,
+                "input_meter_sensor": GHOST,
+                "input_meter_states": ["Generator"],
+                "measure_unit": "current",
+                "main_power_sensor": "sensor.main_current",
+                "output_limit_amps": 36,
+            },
+            "input_meter_not_registered",
+        ),
+        (
+            {
+                "power_sensors": [{**ladder()[0], "current_sensor": GHOST}],
+                "measure_unit": "current",
+                "main_power_sensor": "sensor.main_current",
+            },
+            "appliance_sensor_not_registered",
+        ),
+    ],
+)
+async def test_the_notice_says_what_the_missing_entity_costs(  # noqa: PLR0913, PLR0917
+    hass, world, clock, setup_balancer, options, key
+):
+    """
+    One text served every role (plb25-4).
+
+    For a main meter that is gone it said that nothing is broken, while no
+    overload was being answered.
+    """
+    hass.states.async_set("sensor.main_current", "9", {"unit_of_measurement": "A"})
+    hass.states.async_set("sensor.supply", "Generator")
+    await setup_balancer(**options)
+    await _settle(hass, clock)
+    raised = {
+        issue.translation_key
+        for (domain, _), issue in ir.async_get(hass).issues.items()
+        if domain == DOMAIN
+    }
+    assert raised == {key}
+
+
+def test_every_role_has_its_notice_in_both_languages():
+    """A role without a text would show the reader a bare key."""
+    folder = Path(power_balancer.__file__).parent / "translations"
+    for language in ("en", "it"):
+        issues = json.loads((folder / f"{language}.json").read_text())["issues"]
+        for key in NOT_REGISTERED_TRANSLATION_KEYS.values():
+            assert "{entity_id}" in issues[key]["description"], (language, key)
+            assert issues[key]["title"]
+
+
+async def test_a_main_meter_that_does_not_exist_is_announced_once(
+    hass, world, clock, setup_balancer, monkeypatch
+):
+    """
+    Balancing is stopped, and no start is still under way to wait for.
+
+    A meter that merely has no reading yet stays silent, as before.
+    """
+    said: list[str] = []
+    monkeypatch.setattr(
+        power_balancer.BalancerEventDispatcher,
+        "add_log_entry",
+        lambda _self, message, **_kwargs: said.append(message),
+    )
+    entry = await setup_balancer(main_power_sensor=GHOST)
+    balancer = balancer_of(hass, entry)
+    await _settle(hass, clock)
+    await _settle(hass, clock, 120)
+    balancer._evaluate_entity_health()
+    assert len([line for line in said if "balancing paused" in line]) == 1
+
+
+async def test_a_main_meter_still_starting_is_not_announced(
+    hass, world, clock, setup_balancer
+):
+    hass.states.async_set(MAIN_SENSOR, "unavailable")
+    entry = await setup_balancer()
+    balancer_of(hass, entry)._evaluate_entity_health()
+    await hass.async_block_till_done()
+    events = hass.states.get("sensor.power_load_balancer_log").attributes["events"]
+    assert "balancing paused" not in str(events)
 
 
 async def test_the_owners_actual_ladder_reports_only_what_he_can_act_on(

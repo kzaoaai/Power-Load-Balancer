@@ -92,11 +92,11 @@ from .const import (
     ENTITY_HEALTH_SWEEP_SECONDS,
     ISSUE_TRANSLATION_KEY_DEVICE_NOT_CONTROLLABLE,
     ISSUE_TRANSLATION_KEY_DEVICE_UNAVAILABLE,
-    ISSUE_TRANSLATION_KEY_ENTITY_NOT_REGISTERED,
     LEARN_RUNNING_FLOOR_WATT,
     MEASURE_CURRENT,
     METER_STALE_SECONDS,
     NON_BINARY_ACTIVE_STATE_DOMAINS,
+    NOT_REGISTERED_TRANSLATION_KEYS,
     NOTIFY_BUDGET,
     NOTIFY_PROBLEM,
     NOTIFY_RESTORE,
@@ -1354,7 +1354,7 @@ class PowerLoadBalancer:
             self._get_not_registered_issue_id(entity_id),
             is_fixable=False,
             severity=ir.IssueSeverity.WARNING,
-            translation_key=ISSUE_TRANSLATION_KEY_ENTITY_NOT_REGISTERED,
+            translation_key=NOT_REGISTERED_TRANSLATION_KEYS[entity_type],
             translation_placeholders={"entity_id": entity_id},
         )
         _LOGGER.warning(
@@ -2542,7 +2542,12 @@ class PowerLoadBalancer:
             self._meter_stale = True
             self._reset_sustained_tracking()
             self._refresh_pending_sensor()
-        if self._meter_seen and not self._meter_stale_announced:
+        if (
+            self._meter_seen
+            # Named in the configuration and not in this Home Assistant: no
+            # startup to wait for, and nothing is shed until it is corrected.
+            or self._main_power_sensor_entity_id in self._not_registered_entities
+        ) and not self._meter_stale_announced:
             self._meter_stale_announced = True
             _LOGGER.warning(
                 "Main power sensor %s %s; balancing paused until it reports",

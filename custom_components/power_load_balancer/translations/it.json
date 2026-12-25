@@ -307,9 +307,33 @@
       "title": "Lettore multimediale non controllabile",
       "description": "Il lettore multimediale configurato {entity_id} non supporta l'accensione o lo spegnimento. Power Load Balancer non potrà controllarlo per il bilanciamento. Scegli un altro lettore multimediale o rimuovilo dalla configurazione se non deve essere gestito."
     },
-    "entity_not_registered": {
-      "title": "L'entita configurata per il bilanciamento non esiste",
-      "description": "Power Load Balancer e configurato per usare {entity_id}, ma questa entita non esiste in questo Home Assistant. Non c'e nessun guasto: la configurazione indica qualcosa che non e presente, quindi il bilanciamento la ignora. Apri le opzioni dell'integrazione e scegli un'entita esistente per questa riga, oppure rimuovi la riga. Questo avviso non sparira da solo."
+    "main_meter_not_registered": {
+      "title": "Il contatore principale per il bilanciamento non esiste",
+      "description": "Power Load Balancer legge la casa da {entity_id}, ma questa entità non esiste in questo Home Assistant. **Il bilanciamento è fermo**: finché non viene corretto, nulla viene distaccato in caso di sovraccarico e nulla viene riattivato. Apri le opzioni dell'integrazione, **Impostazioni principali**, e scegli un contatore esistente. Questo avviso non sparirà da solo."
+    },
+    "appliance_not_registered": {
+      "title": "L'apparecchio configurato per il bilanciamento non esiste",
+      "description": "Power Load Balancer è configurato per comandare {entity_id}, ma questa entità non esiste in questo Home Assistant, quindi viene saltata quando serve ridurre il carico. Nella pagina dell'integrazione modifica la riga dell'apparecchio scegliendo un'entità esistente, oppure elimina la riga. Questo avviso non sparirà da solo."
+    },
+    "appliance_sensor_not_registered": {
+      "title": "Il sensore di un apparecchio configurato per il bilanciamento non esiste",
+      "description": "Power Load Balancer legge l'assorbimento di un apparecchio da {entity_id}, ma questa entità non esiste in questo Home Assistant. L'apparecchio viene comunque distaccato, stimato su ciò che se ne sa altrimenti: un'altra lettura, o il suo assorbimento configurato o appreso. Nella pagina dell'integrazione modifica la riga dell'apparecchio e scegli un sensore esistente. Questo avviso non sparirà da solo."
+    },
+    "voltage_sensor_not_registered": {
+      "title": "Il sensore di tensione per il bilanciamento non esiste",
+      "description": "Power Load Balancer legge la tensione da {entity_id}, ma questa entità non esiste in questo Home Assistant, quindi le correnti sono calcolate all'ultima tensione letta, oppure alla tensione di riserva dopo un riavvio. Apri le opzioni dell'integrazione, **Impostazioni principali**, e scegli un sensore esistente oppure svuota il campo. Questo avviso non sparirà da solo."
+    },
+    "budget_source_not_registered": {
+      "title": "La sorgente del budget per il bilanciamento non esiste",
+      "description": "Power Load Balancer ricava la fonte in uso da {entity_id}, ma questa entità non esiste in questo Home Assistant. **Il budget non segue più la fonte** e resta l'ultimo in vigore. Apri le opzioni dell'integrazione, **Budget per fonte**, e scegli un'entità esistente. Questo avviso non sparirà da solo."
+    },
+    "input_meter_not_registered": {
+      "title": "Il contatore dell'ingresso per il bilanciamento non esiste",
+      "description": "Power Load Balancer valuta una fonte su quanto se ne preleva, letto da {entity_id}, ma questa entità non esiste in questo Home Assistant, quindi viene valutata l'intera casa e il distacco può avvenire troppo presto. Apri le opzioni dell'integrazione, **Budget per fonte**, e scegli un sensore esistente. Questo avviso non sparirà da solo."
+    },
+    "battery_sensor_not_registered": {
+      "title": "Il sensore della batteria per il bilanciamento non esiste",
+      "description": "Power Load Balancer legge il livello della batteria da {entity_id}, ma questa entità non esiste in questo Home Assistant. **La protezione batteria non può intervenire**: non spegne nulla, e gli apparecchi che già trattiene tornano solo quando una fonte alimenta di nuovo la casa o la protezione viene disattivata. Apri le opzioni dell'integrazione, **Protezione batteria**, e scegli un sensore esistente. Questo avviso non sparirà da solo."
     }
   },
   "selector": {

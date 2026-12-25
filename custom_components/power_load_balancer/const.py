@@ -3,7 +3,18 @@
 DOMAIN = "power_load_balancer"
 ISSUE_TRANSLATION_KEY_DEVICE_UNAVAILABLE = "device_unavailable"
 ISSUE_TRANSLATION_KEY_DEVICE_NOT_CONTROLLABLE = "device_not_controllable"
-ISSUE_TRANSLATION_KEY_ENTITY_NOT_REGISTERED = "entity_not_registered"
+# What a configured entity that does not exist costs, and where it is set, by the
+# role `_tracked_entities` gives it.
+NOT_REGISTERED_TRANSLATION_KEYS = {
+    "main_power_sensor": "main_meter_not_registered",
+    "appliance": "appliance_not_registered",
+    "power_sensor": "appliance_sensor_not_registered",
+    "current_sensor": "appliance_sensor_not_registered",
+    "voltage_sensor": "voltage_sensor_not_registered",
+    "budget_source": "budget_source_not_registered",
+    "input_meter_sensor": "input_meter_not_registered",
+    "battery_sensor": "battery_sensor_not_registered",
+}
 
 # A restart makes every entity briefly unavailable, and some integrations take
 # minutes to come back. Raising on the first miss turns an ordinary restart
