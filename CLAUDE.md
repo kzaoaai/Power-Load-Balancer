@@ -38,7 +38,7 @@
 
 ## Test and lint
 
-- `./scripts/test` runs the suite (618 tests). It needs `.venv` on Python
+- `./scripts/test` runs the suite (645 tests). It needs `.venv` on Python
   3.14, built from `requirements_test.txt` as `AGENTS.md` describes (harness
   0.13.375 = HA 2026.10.4; the 3.12 / HA 2025.1 harness had no subentries).
 - `uvx ruff@<version pinned in requirements.txt> check .` reports 24
@@ -77,7 +77,15 @@ Production installs the fork through the Home Assistant Marketplace
 
 ## Current state and open items
 
-- Latest release: **v2.5.1** (2026-12-25): an appliance's own sensor no
+- Latest release: **v2.5.2** (2026-12-25): four fixes from a review, each
+  described where it belongs: a budget raise keeps its timer through a
+  change of supply ("Budget"), a shed that lands after its call failed is
+  given back, an appliance that only came back adds nothing to the load
+  estimate, and the repair for a missing entity says what that costs. Not
+  yet installed in production, none of it seen on hardware. Open, the
+  owner's decision: a notification when the house is over its budget and
+  nothing is left to shed (today only a log line).
+- **v2.5.1** (2026-12-25): an appliance's own sensor no
   longer ends a hold on the main meter, what the review of that change
   found around the holds is fixed with it ("Sheds still landing", below),
   and a constant-power appliance with a fixed draw is given back only once
