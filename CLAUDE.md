@@ -125,9 +125,15 @@ Production installs the fork through the Home Assistant Marketplace
   holds the source picker, the raise delay and one number field per state
   (declared `options`, 30 days of recorder history, current state, saved
   ones, plus `add_states`). Submitting a new entity re-lists its states and
-  clears the map. Lower budget applies at once, higher after the delay; a
-  raise already waiting for the same budget keeps its timer (Battery and
-  Solar share one). The supply whose budget is in force is saved in the
+  clears the map. Lower budget applies at once, higher after the delay. A
+  raise already waiting keeps its timer whatever higher budget is named
+  next, and lands on the lowest one named since it began; a still higher
+  one named by then follows once it has been named for the whole delay
+  (`_follow_named_budget`). Before v2.5.2 only the same budget kept the
+  timer before (Battery and Solar share one), so Utility and Solar taking
+  turns would keep the generator's budget in force for as long as they did
+  (the source has been seen alternating for 76 minutes). The supply
+  whose budget is in force is saved in the
   shed Store (`budget_source`) and is the budget a start runs on while the
   source reads unknown or unavailable (decision 4, 2026-12-13: not the
   stored figure, not the lowest budget; Felicity's Home Power Source reads

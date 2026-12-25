@@ -294,6 +294,9 @@ class PowerLoadBalancer:
         self._budget_raise_target: float | None = None
         self._budget_raise_due: str | None = None
         self._budget_raise_state = ""
+        # The budget the source names now, and since when. A state with no
+        # budget in between (unavailable) is not another supply.
+        self._budget_named: tuple[float, float] | None = None
         self._input_sensor: str | None = None
         self._input_states: frozenset[str] = frozenset()
         self._output_limit = 0.0
@@ -748,9 +751,12 @@ class PowerLoadBalancer:
 
         A state the map does not name (unknown, unavailable, a supply nobody
         configured) leaves the budget as it is rather than guessing. A raise
-        already pending to the same budget keeps its timer: Battery and Solar
-        share one budget, and a flip between them restarted the wait each
-        time, so the raise never landed while they flipped.
+        already waiting keeps its timer whatever higher budget is named next,
+        and lands on the lowest one named since it began: every supply seen in
+        that time allows it. A new wait for each let two supplies that take
+        turns faster than the delay hold the generator's budget for as long as
+        they did. What the source names by then, if higher, follows once it
+        has itself been named for the whole delay.
         """
         target = self._budget_source_map.get(source_state)
         if target is None:
@@ -760,6 +766,9 @@ class PowerLoadBalancer:
                 self._power_budget,
             )
             return
+
+        if self._budget_named is None or self._budget_named[0] != target:
+            self._budget_named = (target, monotonic())
 
         if target == self._power_budget:
             self._cancel_budget_raise()
@@ -771,28 +780,55 @@ class PowerLoadBalancer:
             self._take_supply(source_state, target)
             return
 
-        if self._budget_raise_unsub is not None and self._budget_raise_target == target:
+        waiting = self._budget_raise_target
+        if self._budget_raise_unsub is None or waiting is None:
+            self._start_budget_raise(source_state, target, self._budget_raise_delay)
+        elif target <= waiting:
             self._budget_raise_state = source_state
-            return
+            if target < waiting:
+                self._budget_raise_target = target
+                self._refresh_budget_entity()
 
-        self._cancel_budget_raise()
-
-        self._budget_raise_state = source_state
+    def _start_budget_raise(
+        self, source_state: str, target: float, delay: float
+    ) -> None:
+        """Wait before a higher budget is put in force."""
 
         @callback
         def _raise(_now: Any) -> None:
+            landed = self._budget_raise_target
             self._budget_raise_unsub = None
             self._budget_raise_target = None
             self._budget_raise_due = None
-            self._take_supply(self._budget_raise_state, target)
+            self._take_supply(self._budget_raise_state, landed)
+            self._follow_named_budget()
 
-        self._budget_raise_unsub = async_call_later(
-            self.hass, self._budget_raise_delay, _raise
-        )
+        self._budget_raise_state = source_state
+        self._budget_raise_unsub = async_call_later(self.hass, delay, _raise)
         self._budget_raise_target = target
-        due = dt.utcnow() + timedelta(seconds=self._budget_raise_delay)
+        due = dt.utcnow() + timedelta(seconds=delay)
         self._budget_raise_due = due.replace(microsecond=0).isoformat()
         self._refresh_budget_entity()
+
+    def _follow_named_budget(self) -> None:
+        """
+        Go on to the budget the source names now, after a raise to a lower one.
+
+        No event need come for it: the source may have named it for minutes.
+        It waits for what is left of its own delay.
+        """
+        if self._budget_named is None or not self._budget_source_entity:
+            return
+        target, since = self._budget_named
+        state = self.hass.states.get(self._budget_source_entity)
+        if (
+            state is None
+            or target <= self._power_budget
+            or self._budget_source_map.get(state.state) != target
+        ):
+            return
+        left = self._budget_raise_delay - (monotonic() - since)
+        self._start_budget_raise(state.state, target, max(left, 0))
 
     def _take_supply(self, source_state: str, target: float | None = None) -> None:
         """

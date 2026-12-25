@@ -404,3 +404,102 @@ async def test_states_are_offered_from_options_history_and_now(hass, monkeypatch
     monkeypatch.setattr(config_flow, "_recorded_states", _seen)
     states = await config_flow._known_source_states(hass, SOURCE, ["Grid", "Solar"])
     assert states == ["Solar", "Battery", "Generator", "Utility", "Grid"]
+
+
+async def _take_turns(hass, clock, *states: str, every: float) -> None:
+    for state in states:
+        hass.states.async_set(SOURCE, state)
+        await hass.async_block_till_done()
+        await clock.advance(every)
+
+
+async def test_supplies_taking_turns_do_not_hold_the_generators_budget(
+    hass, world, clock, live_timers, setup_balancer
+):
+    """
+    Two higher budgets named in turn, faster than the raise delay (x25-2).
+
+    Each restarted the other's wait, so a 20 A generator budget would stay in
+    force for as long as Utility and Solar alternated (76 minutes were seen).
+    """
+    entry = await _setup(hass, setup_balancer, "Generator")
+    balancer = balancer_of(hass, entry)
+
+    await _take_turns(hass, clock, "Utility", every=40)
+    due = hass.states.get(BUDGET_ENTITY).attributes["raise_due_at"]
+    assert hass.states.get(BUDGET_ENTITY).attributes["pending_raise_to"] == 8200
+    hass.states.async_set(SOURCE, "Solar")
+    await hass.async_block_till_done()
+    attributes = hass.states.get(BUDGET_ENTITY).attributes
+    assert attributes["pending_raise_to"] == 8000, "the lowest named since it began"
+    assert attributes["raise_due_at"] == due, "the wait started again"
+    hass.states.async_set(SOURCE, "Utility")
+    await hass.async_block_till_done()
+    assert hass.states.get(BUDGET_ENTITY).attributes["pending_raise_to"] == 8000
+    assert balancer.power_budget == 4400
+
+    await clock.advance(21)
+    assert balancer.power_budget == 8000
+    assert hass.states.get(BUDGET_ENTITY).attributes["budget_source"] == "Solar"
+
+
+async def test_the_supply_named_since_follows_after_its_own_wait(
+    hass, world, clock, live_timers, setup_balancer
+):
+    """No event need come for it: it waits for what is left of its delay."""
+    entry = await _setup(hass, setup_balancer, "Generator")
+    balancer = balancer_of(hass, entry)
+
+    await _take_turns(hass, clock, "Battery", every=20)
+    await _take_turns(hass, clock, "Utility", every=41)  # 61 s: the first wait ends
+    assert balancer.power_budget == 8000
+    await clock.advance(17)  # 58 s of Utility
+    assert balancer.power_budget == 8000
+    await clock.advance(4)
+    assert balancer.power_budget == 8200
+    assert hass.states.get(BUDGET_ENTITY).attributes["budget_source"] == "Utility"
+    assert hass.states.get(BUDGET_ENTITY).attributes["pending_raise_to"] is None
+
+
+async def test_nothing_follows_a_supply_the_source_no_longer_names(
+    hass, world, clock, live_timers, setup_balancer
+):
+    entry = await _setup(hass, setup_balancer, "Generator")
+    balancer = balancer_of(hass, entry)
+
+    await _take_turns(hass, clock, "Battery", "Utility", every=20)
+    hass.states.async_set(SOURCE, "unavailable")
+    await hass.async_block_till_done()
+    await clock.advance(21)
+    assert balancer.power_budget == 8000
+    await clock.advance(120)
+    assert balancer.power_budget == 8000
+
+
+async def test_a_lower_budget_still_drops_a_raise_that_took_turns(
+    hass, world, clock, live_timers, setup_balancer
+):
+    entry = await _setup(hass, setup_balancer, "Generator")
+    balancer = balancer_of(hass, entry)
+
+    await _take_turns(hass, clock, "Utility", "Solar", "Generator", every=15)
+    await clock.advance(200)
+    assert balancer.power_budget == 4400
+
+
+async def test_two_names_for_the_higher_budget_are_one_wait(
+    hass, world, clock, live_timers, setup_balancer
+):
+    """What is waited for is the budget, not the name that carries it."""
+    hass.states.async_set(SOURCE, "Generator")
+    entry = await setup_balancer(
+        budget_source_entity=SOURCE,
+        budget_source_map={**SOURCE_MAP, "Grid": 8200},
+        budget_raise_delay_seconds=60,
+    )
+    balancer = balancer_of(hass, entry)
+    await _take_turns(hass, clock, "Battery", "Utility", every=20)
+    await _take_turns(hass, clock, "Grid", every=21)
+    assert balancer.power_budget == 8000
+    await clock.advance(20)
+    assert balancer.power_budget == 8200
