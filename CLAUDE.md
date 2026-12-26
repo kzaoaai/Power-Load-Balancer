@@ -95,7 +95,13 @@ Production installs the fork through the Home Assistant Marketplace
   the budget starts the 30 s again, so a load over it in shorter stretches
   is said by the sustained rule or, with that off, not at all. Reviewed by
   a fresh agent (the outage, the lost input). Pinned in
-  `tests/test_unshed_overload.py`; not seen on hardware.
+  `tests/test_unshed_overload.py`; not seen on hardware. Installed in
+  production 2026-12-26 from the update entity, all 38 files md5-equal to
+  the tag, live since that day's 01:48 (local) restart with v2.5.2: a clean
+  setup, no notice yet. The suite on Home Assistant 2026.12.3: 662 pass, 3
+  in `test_entity_health_repairs.py` fail, because 2026.12 derives
+  `disabled_by` from the entry and the device and drops the value the test
+  sets by hand (read in the registry's source, not a fault found live).
 - **v2.5.2** (2026-12-25): four fixes from a review, each
   described where it belongs: a budget raise keeps its timer through a
   change of supply ("Budget"), a shed that lands after its call failed is
